@@ -130,12 +130,9 @@ impl JsonNumberWildcard {
     }
 }
 
-/// Returns the intervals holding every integer whose decimal text can match the pattern, so the
-/// automaton can skip the others without decoding them.
-///
-/// The intervals may hold integers that don't match, such as 414 for `4?4`: the automaton then
-/// matches the text of every integer it doesn't skip. They are exact when the pattern is a sign and
-/// digits followed by wildcards only (`2??`, `-1*`): each wildcard then stands for digits.
+/// Returns the intervals holding every integer whose decimal text can match the pattern, and
+/// whether every integer they hold matches (`exact`). `None` when the pattern starts with a
+/// wildcard: any integer can match.
 fn int_intervals(items: &[PatternItem]) -> Option<IntIntervals> {
     // A leading wildcard can be followed by any digits: no interval to restrict to.
     if !matches!(items.first(), Some(PatternItem::Char(_))) {
@@ -344,7 +341,6 @@ impl JsonNumberWildcardAutomaton {
         match value_type {
             Type::I64 => self.integer_matches(u64_to_i64(bytes)),
             Type::U64 => self.integer_matches(bytes),
-            // `Display`, unlike `ryu`, never uses an exponent, as documented for the wildcards.
             Type::F64 => match &self.regex {
                 DisjunctionRegex::Single(regex) => display_matches(regex, u64_to_f64(bytes)),
                 DisjunctionRegex::Multi(regexes) => display_matches(regexes, u64_to_f64(bytes)),
