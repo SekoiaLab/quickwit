@@ -20,6 +20,9 @@
 //! these terms instead: it decodes each number, and matches its decimal text against the
 //! wildcards.
 
+use std::fmt;
+use std::fmt::Write as _;
+
 use anyhow::Context;
 use tantivy::schema::Type;
 use tantivy::{u64_to_f64, u64_to_i64};
@@ -46,6 +49,16 @@ pub struct JsonNumberWildcard {
     /// The only integers whose text can match the pattern, sorted. `None` when they can't be
     /// bounded (the pattern starts with a wildcard).
     int_intervals: Option<Vec<IntInterval>>,
+    /// Whether the integers whose text matches the pattern are exactly the ones in
+    /// `int_intervals`, so that an integer can be matched without its text.
+    exact_int_intervals: bool,
+}
+
+/// The integers whose text can match a pattern, see [`int_intervals`].
+struct IntIntervals {
+    intervals: Vec<IntInterval>,
+    /// Whether every integer of the intervals matches the pattern.
+    exact: bool,
 }
 
 /// One character of a wildcard pattern.
@@ -101,9 +114,14 @@ impl JsonNumberWildcard {
                 PatternItem::Star => ".*".to_string(),
             })
             .collect();
+        let (int_intervals, exact_int_intervals) = match int_intervals(&items) {
+            Some(IntIntervals { intervals, exact }) => (Some(intervals), exact),
+            None => (None, false),
+        };
         Some(JsonNumberWildcard {
             regex,
-            int_intervals: int_intervals(&items),
+            int_intervals,
+            exact_int_intervals,
         })
     }
 
@@ -113,19 +131,29 @@ impl JsonNumberWildcard {
 }
 
 /// Returns the intervals holding every integer whose decimal text can match the pattern, so the
-/// automaton can skip the others without decoding them. The intervals may hold integers that don't
-/// match: the automaton matches the text of every integer it doesn't skip.
-fn int_intervals(items: &[PatternItem]) -> Option<Vec<IntInterval>> {
+/// automaton can skip the others without decoding them.
+///
+/// The intervals may hold integers that don't match, such as 414 for `4?4`: the automaton then
+/// matches the text of every integer it doesn't skip. They are exact when the pattern is a sign and
+/// digits followed by wildcards only (`2??`, `-1*`): each wildcard then stands for digits.
+fn int_intervals(items: &[PatternItem]) -> Option<IntIntervals> {
     // A leading wildcard can be followed by any digits: no interval to restrict to.
     if !matches!(items.first(), Some(PatternItem::Char(_))) {
         return None;
     }
+    // No integer matches: the empty intervals are exact.
+    let no_integer = || {
+        Some(IntIntervals {
+            intervals: Vec::new(),
+            exact: true,
+        })
+    };
     // The decimal text of an integer has no `.`, and a `-` only as its first character.
     let no_integer_matches = items.iter().enumerate().any(|(position, item)| {
         *item == PatternItem::Char('.') || (position > 0 && *item == PatternItem::Char('-'))
     });
     if no_integer_matches {
-        return Some(Vec::new());
+        return no_integer();
     }
     let negative = items[0] == PatternItem::Char('-');
     let unsigned_items = &items[usize::from(negative)..];
@@ -166,21 +194,27 @@ fn int_intervals(items: &[PatternItem]) -> Option<Vec<IntInterval>> {
     };
 
     if prefix_digits.is_empty() {
-        // `-` followed by a wildcard: any negative integer.
-        return Some(vec![to_signed_interval(1, max_magnitude)]);
+        // `-` followed by a wildcard: any negative integer. Exactly those for `-*`, not for `-?`.
+        return Some(IntIntervals {
+            intervals: vec![to_signed_interval(1, max_magnitude)],
+            exact: !rest.is_empty() && rest.iter().all(|item| *item == PatternItem::Star),
+        });
     }
     if prefix_digits.starts_with('0') {
         // The only integer whose text starts with `0` is 0 itself.
         let zero_matches = prefix_digits == "0" && min_num_extra_digits == 0 && !negative;
-        return Some(if zero_matches {
-            vec![(0, 0)]
-        } else {
-            Vec::new()
+        if !zero_matches {
+            return no_integer();
+        }
+        // The rest of the pattern is empty or made of `*`: it matches exactly 0.
+        return Some(IntIntervals {
+            intervals: vec![(0, 0)],
+            exact: true,
         });
     }
     // Too many digits for an `i128`: too many for an integer of the index too.
     let Ok(prefix) = prefix_digits.parse::<i128>() else {
-        return Some(Vec::new());
+        return no_integer();
     };
     let mut intervals = Vec::new();
     for num_extra_digits in min_num_extra_digits..=max_num_extra_digits {
@@ -201,7 +235,11 @@ fn int_intervals(items: &[PatternItem]) -> Option<Vec<IntInterval>> {
         intervals.push(to_signed_interval(low_magnitude, high_magnitude));
     }
     intervals.sort_unstable();
-    Some(intervals)
+    // Past the leading digits, an integer only has digits: a wildcard always matches one, a digit
+    // of the pattern doesn't.
+    let exact =
+        intervals.is_empty() || !rest.iter().any(|item| matches!(item, PatternItem::Char(_)));
+    Some(IntIntervals { intervals, exact })
 }
 
 /// An automaton matching the numeric terms of a JSON path whose decimal text matches any of
@@ -212,6 +250,8 @@ fn int_intervals(items: &[PatternItem]) -> Option<Vec<IntInterval>> {
 pub struct JsonNumberWildcardAutomaton {
     regex: DisjunctionRegex,
     int_intervals: Option<Vec<IntInterval>>,
+    /// Whether an integer matches exactly when it is in `int_intervals`.
+    exact_int_intervals: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +282,35 @@ fn text_matches<A: Automaton>(automaton: &A, text: &str) -> bool {
     automaton.is_match(&state)
 }
 
+/// Feeds the text written to it to an automaton, without buffering it.
+struct AutomatonWriter<'a, A: Automaton> {
+    automaton: &'a A,
+    state: A::State,
+}
+
+impl<A: Automaton> fmt::Write for AutomatonWriter<'_, A> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            self.state = self.automaton.accept(&self.state, byte);
+            if !self.automaton.can_match(&self.state) {
+                // Stops the formatting: the text can't match any longer.
+                return Err(fmt::Error);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns whether the automaton matches the whole `Display` text of the value. Unlike
+/// `to_string`, it doesn't allocate.
+fn display_matches<A: Automaton>(automaton: &A, value: impl fmt::Display) -> bool {
+    let mut writer = AutomatonWriter {
+        automaton,
+        state: automaton.start(),
+    };
+    write!(writer, "{value}").is_ok() && automaton.is_match(&writer.state)
+}
+
 impl JsonNumberWildcardAutomaton {
     /// Builds the automaton matching the numbers that match any of the wildcards, to walk the
     /// numeric terms of a path once for all of them.
@@ -258,22 +327,46 @@ impl JsonNumberWildcardAutomaton {
             .map(|wildcard| wildcard.int_intervals.clone())
             .collect::<Option<Vec<Vec<IntInterval>>>>()
             .map(|intervals| intervals.concat());
+        // The union of exact intervals is exact for the union of the wildcards.
+        let exact_int_intervals = wildcards
+            .iter()
+            .all(|wildcard| wildcard.exact_int_intervals);
         Ok(JsonNumberWildcardAutomaton {
             regex,
             int_intervals,
+            exact_int_intervals,
         })
     }
 
+    /// Returns whether the decimal text of the number matches. This runs on every number term the
+    /// walk of the term dictionary doesn't skip, so it doesn't allocate.
     fn matches(&self, value_type: Type, bytes: u64) -> bool {
-        let text = match value_type {
-            Type::I64 => u64_to_i64(bytes).to_string(),
-            Type::U64 => bytes.to_string(),
-            Type::F64 => u64_to_f64(bytes).to_string(),
-            _ => return false,
-        };
+        match value_type {
+            Type::I64 => self.integer_matches(u64_to_i64(bytes)),
+            Type::U64 => self.integer_matches(bytes),
+            // `Display`, unlike `ryu`, never uses an exponent, as documented for the wildcards.
+            Type::F64 => match &self.regex {
+                DisjunctionRegex::Single(regex) => display_matches(regex, u64_to_f64(bytes)),
+                DisjunctionRegex::Multi(regexes) => display_matches(regexes, u64_to_f64(bytes)),
+            },
+            _ => false,
+        }
+    }
+
+    fn integer_matches<I: itoa::Integer + Into<i128>>(&self, value: I) -> bool {
+        if self.exact_int_intervals {
+            let value: i128 = value.into();
+            return self
+                .int_intervals
+                .iter()
+                .flatten()
+                .any(|&(low, high)| low <= value && value <= high);
+        }
+        let mut buffer = itoa::Buffer::new();
+        let text = buffer.format(value);
         match &self.regex {
-            DisjunctionRegex::Single(regex) => text_matches(regex, &text),
-            DisjunctionRegex::Multi(regexes) => text_matches(regexes, &text),
+            DisjunctionRegex::Single(regex) => text_matches(regex, text),
+            DisjunctionRegex::Multi(regexes) => text_matches(regexes, text),
         }
     }
 
@@ -372,9 +465,11 @@ mod tests {
     use tantivy::Term;
     use tantivy::fastfield::FastValue;
     use tantivy::schema::Field;
-    use tantivy_fst::Automaton;
+    use tantivy_fst::{Automaton, Regex};
 
-    use super::{JsonNumberWildcard, JsonNumberWildcardAutomaton, JsonNumberWildcardState};
+    use super::{
+        JsonNumberWildcard, JsonNumberWildcardAutomaton, JsonNumberWildcardState, text_matches,
+    };
     use crate::query_ast::wildcard_query::parse_wildcard_query;
 
     fn json_number_wildcard(pattern: &str) -> Option<JsonNumberWildcard> {
@@ -480,6 +575,122 @@ mod tests {
         assert_eq!(intervals("123456789012345678901*"), Some(vec![]));
         assert_eq!(intervals("*04"), None);
         assert_eq!(intervals("?0"), None);
+    }
+
+    #[test]
+    fn test_exact_int_intervals() {
+        let exact = |pattern: &str| json_number_wildcard(pattern).unwrap().exact_int_intervals;
+        for pattern in [
+            "2??",
+            "2*",
+            "2?*",
+            "-1?",
+            "-1*",
+            "-*",
+            "0",
+            "0*",
+            "18446744073709551615",
+            // No integer matches.
+            "0?",
+            "2.5*",
+            "2-*",
+            "123456789012345678901*",
+        ] {
+            assert!(exact(pattern), "{pattern}");
+        }
+        for pattern in ["4?4", "1*5", "2*0", "-?", "-", "*04", "?0", "*"] {
+            assert!(!exact(pattern), "{pattern}");
+        }
+    }
+
+    /// The numbers must match exactly when their `to_string` text matches the regex of the
+    /// wildcards, whichever way the automaton decides.
+    #[test]
+    fn test_json_number_wildcard_automaton_matches_like_to_string() {
+        let mut integers: Vec<i128> = vec![0, i64::MIN as i128, i64::MAX as i128, u64::MAX as i128];
+        for exponent in 0..=19u32 {
+            let power = 10i128.pow(exponent);
+            for value in [
+                power - 1,
+                power,
+                power + 1,
+                2 * power,
+                3 * power - 1,
+                4 * power + 4,
+            ] {
+                integers.push(value);
+                integers.push(-value);
+            }
+        }
+        // The terms of the integer, as `i64` and as `u64` when they fit.
+        let integer_terms = |value: i128| {
+            let mut terms = Vec::new();
+            if let Ok(value) = i64::try_from(value) {
+                terms.push(number_term_bytes(value));
+            }
+            if let Ok(value) = u64::try_from(value) {
+                terms.push(number_term_bytes(value));
+            }
+            terms
+        };
+        let mut cases: Vec<(String, Vec<u8>)> = integers
+            .iter()
+            .flat_map(|&value| {
+                integer_terms(value)
+                    .into_iter()
+                    .map(move |term| (value.to_string(), term))
+            })
+            .collect();
+        for value in [
+            2.5f64, -12.5, 200.5, 0.0000001, 1.5e-300, 123.456, -0.5, 1e21, 2.0e20,
+        ] {
+            cases.push((value.to_string(), number_term_bytes(value)));
+        }
+
+        let wildcard_sets: Vec<Vec<&str>> = [
+            "2??",
+            "2*",
+            "2?*",
+            "-1?",
+            "-*",
+            "-?",
+            "0*",
+            "1?",
+            "9*",
+            "4?4",
+            "1*5",
+            "*04",
+            "?0",
+            "*",
+            "2.5*",
+            "*.5",
+            "1844674407370955161?",
+            "-922337203685477580*",
+        ]
+        .into_iter()
+        .map(|pattern| vec![pattern])
+        .chain([vec!["2??", "3*"], vec!["2??", "*04"], vec!["4?4", "-*"]])
+        .collect();
+        for patterns in wildcard_sets {
+            let wildcards: Vec<JsonNumberWildcard> = patterns
+                .iter()
+                .map(|pattern| json_number_wildcard(pattern).unwrap())
+                .collect();
+            let regexes: Vec<Regex> = wildcards
+                .iter()
+                .map(|wildcard| Regex::new(&wildcard.regex).unwrap())
+                .collect();
+            let automaton = JsonNumberWildcardAutomaton::from_wildcards(&wildcards).unwrap();
+            for (text, term) in &cases {
+                let expected = regexes.iter().any(|regex| text_matches(regex, text));
+                let (state, _) = run_automaton(&automaton, term);
+                assert_eq!(
+                    state == JsonNumberWildcardState::Match,
+                    expected,
+                    "{patterns:?} on {text}"
+                );
+            }
+        }
     }
 
     #[test]

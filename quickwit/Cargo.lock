@@ -7062,6 +7062,7 @@ dependencies = [
  "bitpacking",
  "criterion",
  "hex",
+ "itoa",
  "once_cell",
  "proptest",
  "quickwit-common",
