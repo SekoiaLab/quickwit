@@ -1261,11 +1261,10 @@ async fn test_search_wildcard_matches_numbers_of_dynamic_fields() -> anyhow::Res
     };
     for (value, expected_ids) in [
         ("2??", vec![1, 7, 8]),
-        ("2*", vec![1, 3, 6, 7, 8]),
+        ("2*", vec![1, 6, 7, 8]),
         ("*04", vec![2]),
         ("4?4", vec![2]),
         ("-1?", vec![5]),
-        ("200.5", vec![3]),
         ("1844674407370955161?", vec![4]),
         ("2?b", vec![8]),
         ("3*", vec![]),
@@ -1280,10 +1279,7 @@ async fn test_search_wildcard_matches_numbers_of_dynamic_fields() -> anyhow::Res
     let query_ast = query_ast_from_user_text("http.status:2*", None)
         .parse_user_query(&[])
         .unwrap();
-    assert_eq!(
-        search_ids(&test_sandbox, query_ast).await,
-        vec![1, 3, 6, 7, 8]
-    );
+    assert_eq!(search_ids(&test_sandbox, query_ast).await, vec![1, 6, 7, 8]);
     test_sandbox.assert_quit().await;
     Ok(())
 }

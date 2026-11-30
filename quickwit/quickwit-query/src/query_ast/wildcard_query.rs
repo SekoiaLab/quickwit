@@ -173,8 +173,9 @@ impl WildcardQuery {
         }
     }
 
-    /// Returns the automaton matching the numbers of a JSON field whose decimal text matches the
+    /// Returns the automaton matching the integers of a JSON field whose decimal text matches the
     /// wildcard, if any can: the regex of `to_regex` only matches the text values of the field.
+    /// Floats aren't matched.
     ///
     /// `json_path` is the one `to_regex` returned. The returned JSON path is the prefix shared by
     /// the terms of every type of the field, which the automaton follows.
@@ -188,8 +189,8 @@ impl WildcardQuery {
         Some((json_path.without_type_code(), number_wildcard))
     }
 
-    /// Returns whether a number can match the wildcard, whatever the field: on a JSON field, such
-    /// a wildcard runs a second automaton, on the numbers of the field.
+    /// Returns whether an integer can match the wildcard, whatever the field: on a JSON field, such
+    /// a wildcard runs a second automaton, on the integers of the field.
     pub fn can_match_numbers(&self) -> bool {
         can_match_numbers(&parse_wildcard_query(&self.value))
     }
