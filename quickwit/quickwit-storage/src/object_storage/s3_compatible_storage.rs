@@ -52,7 +52,7 @@ use tracing::{info, instrument, warn};
 
 use crate::metrics::{STORAGE_METRICS, object_storage_get_slice_in_flight_guards};
 use crate::metrics_wrappers::{
-    ActionLabel, DownloadKind, RequestMetricsWrapperExt, aws_retry_with_metrics,
+    ActionLabel, DownloadKind, RequestMetricsWrapperExt, aws_retry_with_metrics, coalesce_segments,
     collect_with_download_metrics, copy_with_download_metrics,
 };
 use crate::object_storage::MultiPartPolicy;
@@ -177,6 +177,36 @@ where
 /// With [`RetryParams::aggressive`], the throttling backoff between the 5 attempts lasts 5.85s at
 /// most, so it fits in the deadline as long as the attempt timeout is at least 2s.
 const DEADLINE_FACTOR: u32 = 3;
+
+/// Ranges up to this size are downloaded in [`SMALL_SLICE_CHUNK_NUM_BYTES`] parts, larger ones in
+/// [`LARGE_SLICE_CHUNK_NUM_BYTES`] parts. 8 and 16 MiB are the part sizes object stores advise for
+/// parallel ranged GETs.
+const LARGE_SLICE_MIN_NUM_BYTES: usize = 80 << 20;
+const SMALL_SLICE_CHUNK_NUM_BYTES: usize = 8 << 20;
+const LARGE_SLICE_CHUNK_NUM_BYTES: usize = 16 << 20;
+
+/// Whether `get_slice` splits large ranges into parallel GETs. On by default; set
+/// `QW_S3_GET_SLICE_CHUNKING=false` to fetch every range with a single GET.
+static GET_SLICE_CHUNKING_ENABLED: Lazy<bool> =
+    Lazy::new(|| quickwit_common::get_bool_from_env("QW_S3_GET_SLICE_CHUNKING", true));
+
+/// The parts in which `get_slice` downloads `range`, in order: a single part up to 8 MiB, 8 MiB
+/// parts up to 80 MiB, 16 MiB parts above. The last part holds the remainder.
+fn slice_chunks(range: Range<usize>) -> Vec<Range<usize>> {
+    let chunk_num_bytes = if range.len() <= LARGE_SLICE_MIN_NUM_BYTES {
+        SMALL_SLICE_CHUNK_NUM_BYTES
+    } else {
+        LARGE_SLICE_CHUNK_NUM_BYTES
+    };
+    if range.len() <= chunk_num_bytes {
+        return vec![range];
+    }
+    range
+        .clone()
+        .step_by(chunk_num_bytes)
+        .map(|start| start..(start + chunk_num_bytes).min(range.end))
+        .collect()
+}
 
 /// Records the outcome of a `get_slice` subject to a timeout policy, in the same metric as
 /// [`crate::TimeoutAndRetryStorage`]: either it gave up because its last attempt timed out, or it
@@ -865,6 +895,32 @@ impl S3CompatibleObjectStorage {
         Ok(payload)
     }
 
+    /// Downloads a byte range as several ranged GETs sent in parallel (see [`slice_chunks`]), then
+    /// joins them in order. A single connection streams well below what the node can receive on
+    /// some object stores, so a large range downloads faster in parts. Each part is a full
+    /// [`Self::get_to_bytes`]: its own connection permit, retries and timeout, sized to the part.
+    async fn get_slice_in_chunks(&self, path: &Path, range: Range<usize>) -> StorageResult<Bytes> {
+        let chunks = if *GET_SLICE_CHUNKING_ENABLED {
+            slice_chunks(range.clone())
+        } else {
+            vec![range.clone()]
+        };
+        if chunks.len() == 1 {
+            return self.get_to_bytes(path, Some(range)).await;
+        }
+        let parts = futures::future::try_join_all(
+            chunks
+                .into_iter()
+                .map(|chunk| self.get_to_bytes(path, Some(chunk))),
+        )
+        .await?;
+        // This copies every byte once more. Before making it a production feature, download the
+        // parts straight into one buffer instead.
+        let bytes =
+            coalesce_segments(parts, range.len(), self.assembly_thread_pool.as_ref()).await?;
+        Ok(bytes)
+    }
+
     /// Bulk delete implementation based on the DeleteObject API:
     /// <https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html>
     async fn bulk_delete_single(&self, paths: &[&Path]) -> Result<(), BulkDeleteError> {
@@ -1073,7 +1129,7 @@ impl Storage for S3CompatibleObjectStorage {
 
     #[instrument(level = "debug", skip(self, range), fields(range.start = range.start, range.end = range.end))]
     async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
-        self.get_to_bytes(path, Some(range.clone()))
+        self.get_slice_in_chunks(path, range.clone())
             .await
             .map(into_owned_bytes)
             .map_err(|err| {
@@ -1598,6 +1654,61 @@ mod tests {
             assembly_thread_pool: None,
             timeout_policy: None,
         }
+    }
+
+    #[test]
+    fn test_slice_chunks() {
+        const MIB: usize = 1 << 20;
+        // Up to 8 MiB: a single GET.
+        assert_eq!(slice_chunks(0..8 * MIB), vec![0..8 * MIB]);
+        // Above 8 MiB and up to 80 MiB: 8 MiB parts, the last one holding the remainder.
+        assert_eq!(
+            slice_chunks(0..8 * MIB + 1),
+            vec![0..8 * MIB, 8 * MIB..8 * MIB + 1]
+        );
+        let parts = slice_chunks(0..80 * MIB);
+        assert_eq!(parts.len(), 10);
+        assert!(parts.iter().all(|part| part.len() == 8 * MIB));
+        // Above 80 MiB: 16 MiB parts.
+        let parts = slice_chunks(0..80 * MIB + 1);
+        assert_eq!(parts.len(), 6);
+        assert!(parts[..5].iter().all(|part| part.len() == 16 * MIB));
+        assert_eq!(parts[5], 80 * MIB..80 * MIB + 1);
+        assert_eq!(slice_chunks(0..177 * MIB).len(), 12);
+        // Parts cover the range exactly, in order, also when it does not start at 0.
+        let range = 3..3 + 20 * MIB;
+        let parts = slice_chunks(range.clone());
+        assert_eq!(parts.first().unwrap().start, range.start);
+        assert_eq!(parts.last().unwrap().end, range.end);
+        assert!(parts.windows(2).all(|pair| pair[0].end == pair[1].start));
+    }
+
+    #[tokio::test]
+    async fn test_s3_compatible_storage_get_slice_downloads_large_range_in_parallel_parts() {
+        const MIB: usize = 1 << 20;
+        let first_part = vec![b'a'; 8 * MIB];
+        let second_part = vec![b'a'; MIB];
+        // Both bodies hold the same byte, so the result does not depend on which part the
+        // replay client answers first.
+        let client = StaticReplayClient::new(vec![
+            get_object_event(206, SdkBody::from(first_part)),
+            get_object_event(206, SdkBody::from(second_part)),
+        ]);
+        let s3_storage = s3_storage_for_get_test(client.clone());
+
+        let slice = s3_storage
+            .get_slice(Path::new("my-path"), 0..9 * MIB)
+            .await
+            .unwrap();
+
+        assert_eq!(slice.len(), 9 * MIB);
+        assert!(slice.as_slice().iter().all(|byte| *byte == b'a'));
+        let mut ranges: Vec<String> = client
+            .actual_requests()
+            .map(|request| request.headers().get("range").unwrap().to_string())
+            .collect();
+        ranges.sort();
+        assert_eq!(ranges, vec!["bytes=0-8388607", "bytes=8388608-9437183"]);
     }
 
     #[tokio::test]
