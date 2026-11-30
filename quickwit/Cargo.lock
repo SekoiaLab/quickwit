@@ -7062,6 +7062,7 @@ dependencies = [
  "bitpacking",
  "criterion",
  "hex",
+ "itoa",
  "once_cell",
  "proptest",
  "quickwit-common",
@@ -7075,6 +7076,7 @@ dependencies = [
  "tantivy",
  "tantivy-fst",
  "thiserror 2.0.17",
+ "tikv-jemallocator",
  "time",
  "tracing",
 ]
