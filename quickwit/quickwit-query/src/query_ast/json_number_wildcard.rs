@@ -46,19 +46,68 @@ pub struct JsonNumberWildcard {
     ///
     /// It is built from the pattern as written: unlike text, numbers aren't tokenized.
     regex: String,
-    /// The only integers whose text can match the pattern, sorted. `None` when they can't be
-    /// bounded (the pattern starts with a wildcard).
-    int_intervals: Option<Vec<IntInterval>>,
-    /// Whether the integers whose text matches the pattern are exactly the ones in
-    /// `int_intervals`, so that an integer can be matched without its text.
-    exact_int_intervals: bool,
+    /// The integers whose text can match the pattern.
+    integers: IntegerMatches,
+    /// Whether the text of a float can match the pattern. Floats are only
+    /// indexed as `f64` when they aren't integers: their text has a `.`
+    /// followed by digits. Matching floats is best effort, given they have many
+    /// representations.
+    floats_can_match: bool,
 }
 
-/// The integers whose text can match a pattern, see [`int_intervals`].
-struct IntIntervals {
-    intervals: Vec<IntInterval>,
-    /// Whether every integer of the intervals matches the pattern.
-    exact: bool,
+/// The integers whose decimal text can match a pattern.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum IntegerMatches {
+    /// No integer matches: `2.5*`, `0?`, `-0*`. Integer terms are skipped at their type code.
+    Never,
+    /// Any integer may match: `*04`, `?0`. The text of every integer is checked.
+    Unbounded,
+    /// Only the integers of the intervals may match: `4?4` gives [400, 499], which holds 400. The
+    /// others are skipped without being decoded, the text of the ones inside is checked.
+    Within(Vec<IntInterval>),
+    /// Exactly the integers of the intervals match: `2??`, `-1*`. The others are skipped without
+    /// being decoded, and no text is checked.
+    Exactly(Vec<IntInterval>),
+}
+
+impl IntegerMatches {
+    /// Returns `Exactly` or `Within` the intervals, or `Never` if there are none.
+    fn bounded(mut intervals: Vec<IntInterval>, exact: bool) -> Self {
+        if intervals.is_empty() {
+            return IntegerMatches::Never;
+        }
+        intervals.sort_unstable();
+        if exact {
+            IntegerMatches::Exactly(intervals)
+        } else {
+            IntegerMatches::Within(intervals)
+        }
+    }
+
+    /// Returns the integers matching any of several patterns.
+    fn union<'a>(all_integer_matches: impl IntoIterator<Item = &'a IntegerMatches>) -> Self {
+        let mut intervals = Vec::new();
+        let mut exact = true;
+        for integer_matches in all_integer_matches {
+            match integer_matches {
+                IntegerMatches::Never => {}
+                IntegerMatches::Unbounded => return IntegerMatches::Unbounded,
+                IntegerMatches::Within(within) => {
+                    intervals.extend_from_slice(within);
+                    exact = false;
+                }
+                IntegerMatches::Exactly(exactly) => intervals.extend_from_slice(exactly),
+            }
+        }
+        IntegerMatches::bounded(intervals, exact)
+    }
+}
+
+/// Returns whether an interval holds an integer between `lowest` and `highest`.
+fn intervals_overlap(intervals: &[IntInterval], lowest: i128, highest: i128) -> bool {
+    intervals
+        .iter()
+        .any(|&(low, high)| low <= highest && lowest <= high)
 }
 
 /// One character of a wildcard pattern.
@@ -71,8 +120,8 @@ enum PatternItem {
     Star,
 }
 
-/// Returns the characters of the pattern, or `None` if no number can match it: it is empty, or has
-/// a character that is neither a wildcard nor part of a number.
+/// Returns the characters of the pattern, or `None` if it is empty or has a character that no
+/// number has in its text: neither a wildcard, a digit, `.` nor `-`.
 fn number_pattern_items(sub_queries: &[SubQuery]) -> Option<Vec<PatternItem>> {
     let mut items = Vec::new();
     for sub_query in sub_queries {
@@ -97,31 +146,36 @@ fn number_pattern_items(sub_queries: &[SubQuery]) -> Option<Vec<PatternItem>> {
     Some(items)
 }
 
+/// Returns the regex matching the text the pattern matches.
+fn number_regex(items: &[PatternItem]) -> String {
+    items
+        .iter()
+        .map(|item| match item {
+            PatternItem::Char(c) => regex::escape(c.encode_utf8(&mut [0; 4])),
+            PatternItem::Any => ".".to_string(),
+            PatternItem::Star => ".*".to_string(),
+        })
+        .collect()
+}
+
 /// Returns whether a number can match the wildcard pattern.
 pub(super) fn can_match_numbers(sub_queries: &[SubQuery]) -> bool {
-    number_pattern_items(sub_queries).is_some()
+    JsonNumberWildcard::from_sub_queries(sub_queries).is_some()
 }
 
 impl JsonNumberWildcard {
-    /// Returns `None` if no number can match the pattern, see [`can_match_numbers`].
+    /// Returns `None` if no number can match the pattern: neither an integer nor a float.
     pub(super) fn from_sub_queries(sub_queries: &[SubQuery]) -> Option<Self> {
         let items = number_pattern_items(sub_queries)?;
-        let regex = items
-            .iter()
-            .map(|item| match item {
-                PatternItem::Char(c) => regex::escape(c.encode_utf8(&mut [0; 4])),
-                PatternItem::Any => ".".to_string(),
-                PatternItem::Star => ".*".to_string(),
-            })
-            .collect();
-        let (int_intervals, exact_int_intervals) = match int_intervals(&items) {
-            Some(IntIntervals { intervals, exact }) => (Some(intervals), exact),
-            None => (None, false),
-        };
+        let integers = integer_matches(&items);
+        let floats_can_match = floats_can_match(&items);
+        if integers == IntegerMatches::Never && !floats_can_match {
+            return None;
+        }
         Some(JsonNumberWildcard {
-            regex,
-            int_intervals,
-            exact_int_intervals,
+            regex: number_regex(&items),
+            integers,
+            floats_can_match,
         })
     }
 
@@ -130,27 +184,20 @@ impl JsonNumberWildcard {
     }
 }
 
-/// Returns the intervals holding every integer whose decimal text can match the pattern, and
-/// whether every integer they hold matches (`exact`). `None` when the pattern starts with a
-/// wildcard: any integer can match.
-fn int_intervals(items: &[PatternItem]) -> Option<IntIntervals> {
+/// Returns the integers whose decimal text can match the pattern.
+///
+/// They are bounded by the leading digits and the length of the pattern: `2??` gives [200, 299].
+fn integer_matches(items: &[PatternItem]) -> IntegerMatches {
     // A leading wildcard can be followed by any digits: no interval to restrict to.
     if !matches!(items.first(), Some(PatternItem::Char(_))) {
-        return None;
+        return IntegerMatches::Unbounded;
     }
-    // No integer matches: the empty intervals are exact.
-    let no_integer = || {
-        Some(IntIntervals {
-            intervals: Vec::new(),
-            exact: true,
-        })
-    };
     // The decimal text of an integer has no `.`, and a `-` only as its first character.
     let no_integer_matches = items.iter().enumerate().any(|(position, item)| {
         *item == PatternItem::Char('.') || (position > 0 && *item == PatternItem::Char('-'))
     });
     if no_integer_matches {
-        return no_integer();
+        return IntegerMatches::Never;
     }
     let negative = items[0] == PatternItem::Char('-');
     let unsigned_items = &items[usize::from(negative)..];
@@ -191,27 +238,26 @@ fn int_intervals(items: &[PatternItem]) -> Option<IntIntervals> {
     };
 
     if prefix_digits.is_empty() {
-        // `-` followed by a wildcard: any negative integer. Exactly those for `-*`, not for `-?`.
-        return Some(IntIntervals {
-            intervals: vec![to_signed_interval(1, max_magnitude)],
-            exact: !rest.is_empty() && rest.iter().all(|item| *item == PatternItem::Star),
-        });
+        // `-` alone matches no integer.
+        if rest.is_empty() {
+            return IntegerMatches::Never;
+        }
+        // `-` followed by wildcards: any negative integer. Exactly those for `-*`, not for `-?`.
+        let exact = rest.iter().all(|item| *item == PatternItem::Star);
+        return IntegerMatches::bounded(vec![to_signed_interval(1, max_magnitude)], exact);
     }
     if prefix_digits.starts_with('0') {
         // The only integer whose text starts with `0` is 0 itself.
         let zero_matches = prefix_digits == "0" && min_num_extra_digits == 0 && !negative;
         if !zero_matches {
-            return no_integer();
+            return IntegerMatches::Never;
         }
         // The rest of the pattern is empty or made of `*`: it matches exactly 0.
-        return Some(IntIntervals {
-            intervals: vec![(0, 0)],
-            exact: true,
-        });
+        return IntegerMatches::Exactly(vec![(0, 0)]);
     }
     // Too many digits for an `i128`: too many for an integer of the index too.
     let Ok(prefix) = prefix_digits.parse::<i128>() else {
-        return no_integer();
+        return IntegerMatches::Never;
     };
     let mut intervals = Vec::new();
     for num_extra_digits in min_num_extra_digits..=max_num_extra_digits {
@@ -231,12 +277,49 @@ fn int_intervals(items: &[PatternItem]) -> Option<IntIntervals> {
         };
         intervals.push(to_signed_interval(low_magnitude, high_magnitude));
     }
-    intervals.sort_unstable();
     // Past the leading digits, an integer only has digits: a wildcard always matches one, a digit
     // of the pattern doesn't.
-    let exact =
-        intervals.is_empty() || !rest.iter().any(|item| matches!(item, PatternItem::Char(_)));
-    Some(IntIntervals { intervals, exact })
+    let exact = !rest.iter().any(|item| matches!(item, PatternItem::Char(_)));
+    IntegerMatches::bounded(intervals, exact)
+}
+
+/// Returns whether the decimal text of a float can match the pattern.
+///
+/// Floats are only indexed as `f64` when they aren't integers, and `Display` writes them without
+/// exponent: their text is an optional `-`, digits, a single `.` and digits again. This rules out
+/// patterns such as IP addresses (`10.0.*`) and dates (`2026-11-*`). It may let through patterns no
+/// float matches, such as `0?`: the text of each float is then checked.
+fn floats_can_match(items: &[PatternItem]) -> bool {
+    let mut num_dots = 0;
+    for (position, item) in items.iter().enumerate() {
+        let previous_items = &items[..position];
+        match item {
+            // The `-` comes first: only `*`, which can be empty, can come before it.
+            PatternItem::Char('-')
+                if previous_items.iter().any(|item| *item != PatternItem::Star) =>
+            {
+                return false;
+            }
+            PatternItem::Char('.') => {
+                // Digits come on both sides of the `.`.
+                let first_or_after_sign =
+                    matches!(previous_items.last(), None | Some(PatternItem::Char('-')));
+                if first_or_after_sign || position == items.len() - 1 {
+                    return false;
+                }
+                num_dots += 1;
+            }
+            _ => {}
+        }
+    }
+    match num_dots {
+        // A wildcard has to stand for the `.`.
+        0 => items
+            .iter()
+            .any(|item| matches!(item, PatternItem::Any | PatternItem::Star)),
+        1 => true,
+        _ => false,
+    }
 }
 
 /// An automaton matching the numeric terms of a JSON path whose decimal text matches any of
@@ -246,9 +329,10 @@ fn int_intervals(items: &[PatternItem]) -> Option<IntIntervals> {
 /// [`super::JsonPathPrefix`]: it reads a type code and the 8 bytes of the value.
 pub struct JsonNumberWildcardAutomaton {
     regex: DisjunctionRegex,
-    int_intervals: Option<Vec<IntInterval>>,
-    /// Whether an integer matches exactly when it is in `int_intervals`.
-    exact_int_intervals: bool,
+    /// The integers whose text can match any of the wildcards.
+    integers: IntegerMatches,
+    /// Whether the text of a float can match any of the wildcards.
+    floats_can_match: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,20 +402,10 @@ impl JsonNumberWildcardAutomaton {
             .collect();
         let regex = Regex::from_patterns(&patterns)
             .with_context(|| format!("failed to parse regexes {patterns:?}"))?;
-        // The integers that can match any of the wildcards; unbounded if one of them is.
-        let int_intervals = wildcards
-            .iter()
-            .map(|wildcard| wildcard.int_intervals.clone())
-            .collect::<Option<Vec<Vec<IntInterval>>>>()
-            .map(|intervals| intervals.concat());
-        // The union of exact intervals is exact for the union of the wildcards.
-        let exact_int_intervals = wildcards
-            .iter()
-            .all(|wildcard| wildcard.exact_int_intervals);
         Ok(JsonNumberWildcardAutomaton {
             regex,
-            int_intervals,
-            exact_int_intervals,
+            integers: IntegerMatches::union(wildcards.iter().map(|wildcard| &wildcard.integers)),
+            floats_can_match: wildcards.iter().any(|wildcard| wildcard.floats_can_match),
         })
     }
 
@@ -339,8 +413,9 @@ impl JsonNumberWildcardAutomaton {
     /// walk of the term dictionary doesn't skip, so it doesn't allocate.
     fn matches(&self, value_type: Type, bytes: u64) -> bool {
         match value_type {
-            Type::I64 => self.integer_matches(u64_to_i64(bytes)),
-            Type::U64 => self.integer_matches(bytes),
+            Type::I64 => self.matches_integer(u64_to_i64(bytes)),
+            Type::U64 => self.matches_integer(bytes),
+            // `Display`, unlike `ryu`, never uses an exponent.
             Type::F64 => match &self.regex {
                 DisjunctionRegex::Single(regex) => display_matches(regex, u64_to_f64(bytes)),
                 DisjunctionRegex::Multi(regexes) => display_matches(regexes, u64_to_f64(bytes)),
@@ -349,27 +424,34 @@ impl JsonNumberWildcardAutomaton {
         }
     }
 
-    fn integer_matches<I: itoa::Integer + Into<i128>>(&self, value: I) -> bool {
-        if self.exact_int_intervals {
+    fn matches_integer<I: itoa::Integer + Into<i128> + Copy>(&self, value: I) -> bool {
+        // The walk of the term dictionary doesn't check every byte of the terms it reads: the
+        // integers out of the intervals can get here.
+        let in_intervals = |intervals: &[IntInterval]| {
             let value: i128 = value.into();
-            return self
-                .int_intervals
-                .iter()
-                .flatten()
-                .any(|&(low, high)| low <= value && value <= high);
-        }
-        let mut buffer = itoa::Buffer::new();
-        let text = buffer.format(value);
-        match &self.regex {
-            DisjunctionRegex::Single(regex) => text_matches(regex, text),
-            DisjunctionRegex::Multi(regexes) => text_matches(regexes, text),
+            intervals_overlap(intervals, value, value)
+        };
+        match &self.integers {
+            IntegerMatches::Never => false,
+            IntegerMatches::Exactly(intervals) => in_intervals(intervals),
+            IntegerMatches::Within(intervals) if !in_intervals(intervals) => false,
+            IntegerMatches::Within(_) | IntegerMatches::Unbounded => {
+                let mut buffer = itoa::Buffer::new();
+                let text = buffer.format(value);
+                match &self.regex {
+                    DisjunctionRegex::Single(regex) => text_matches(regex, text),
+                    DisjunctionRegex::Multi(regexes) => text_matches(regexes, text),
+                }
+            }
         }
     }
 
-    /// Returns whether the values starting with the `num_bytes` bytes read so far can match.
-    fn may_match(&self, value_type: Type, num_bytes: u8, bytes: u64) -> bool {
-        let Some(int_intervals) = &self.int_intervals else {
-            return true;
+    /// Returns whether the integers starting with the `num_bytes` bytes read so far can match.
+    fn integer_may_match(&self, value_type: Type, num_bytes: u8, bytes: u64) -> bool {
+        let intervals = match &self.integers {
+            IntegerMatches::Never => return false,
+            IntegerMatches::Unbounded => return true,
+            IntegerMatches::Within(intervals) | IntegerMatches::Exactly(intervals) => intervals,
         };
         let decode = |encoded: u128| -> i128 {
             match value_type {
@@ -382,10 +464,7 @@ impl JsonNumberWildcardAutomaton {
         let highest_encoded = lowest_encoded + (1u128 << num_unknown_bits) - 1;
         // The sortable encoding is monotonic: the values read so far span the interval between the
         // lowest and the highest encoded value.
-        let (lowest, highest) = (decode(lowest_encoded), decode(highest_encoded));
-        int_intervals
-            .iter()
-            .any(|&(low, high)| low <= highest && lowest <= high)
+        intervals_overlap(intervals, decode(lowest_encoded), decode(highest_encoded))
     }
 }
 
@@ -404,8 +483,7 @@ impl Automaton for JsonNumberWildcardAutomaton {
         match *state {
             JsonNumberWildcardState::Type | JsonNumberWildcardState::Match => true,
             JsonNumberWildcardState::Dead => false,
-            // Floats are only indexed as `f64` when they aren't integers: they are rare, and their
-            // text can't be bounded by integer intervals.
+            // The text of a float can't be bounded by the bytes read so far.
             JsonNumberWildcardState::Value {
                 value_type: Type::F64,
                 ..
@@ -414,22 +492,29 @@ impl Automaton for JsonNumberWildcardAutomaton {
                 value_type,
                 num_bytes,
                 bytes,
-            } => self.may_match(value_type, num_bytes, bytes),
+            } => self.integer_may_match(value_type, num_bytes, bytes),
         }
     }
 
     fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
         match *state {
-            JsonNumberWildcardState::Type => match Type::from_code(byte) {
-                Some(value_type @ (Type::I64 | Type::U64 | Type::F64)) => {
-                    JsonNumberWildcardState::Value {
-                        value_type,
-                        num_bytes: 0,
-                        bytes: 0,
+            JsonNumberWildcardState::Type => {
+                let type_can_match = |value_type| match value_type {
+                    Type::I64 | Type::U64 => self.integers != IntegerMatches::Never,
+                    Type::F64 => self.floats_can_match,
+                    _ => false,
+                };
+                match Type::from_code(byte) {
+                    Some(value_type) if type_can_match(value_type) => {
+                        JsonNumberWildcardState::Value {
+                            value_type,
+                            num_bytes: 0,
+                            bytes: 0,
+                        }
                     }
+                    _ => JsonNumberWildcardState::Dead,
                 }
-                _ => JsonNumberWildcardState::Dead,
-            },
+            }
             JsonNumberWildcardState::Value {
                 value_type,
                 num_bytes,
@@ -464,7 +549,8 @@ mod tests {
     use tantivy_fst::{Automaton, Regex};
 
     use super::{
-        JsonNumberWildcard, JsonNumberWildcardAutomaton, JsonNumberWildcardState, text_matches,
+        IntegerMatches, JsonNumberWildcard, JsonNumberWildcardAutomaton, JsonNumberWildcardState,
+        floats_can_match, integer_matches, number_pattern_items, number_regex, text_matches,
     };
     use crate::query_ast::wildcard_query::parse_wildcard_query;
 
@@ -472,8 +558,12 @@ mod tests {
         JsonNumberWildcard::from_sub_queries(&parse_wildcard_query(pattern))
     }
 
-    fn intervals(pattern: &str) -> Option<Vec<(i128, i128)>> {
-        json_number_wildcard(pattern).unwrap().int_intervals
+    fn integers(pattern: &str) -> IntegerMatches {
+        integer_matches(&number_pattern_items(&parse_wildcard_query(pattern)).unwrap())
+    }
+
+    fn floats(pattern: &str) -> bool {
+        floats_can_match(&number_pattern_items(&parse_wildcard_query(pattern)).unwrap())
     }
 
     /// The bytes the automaton reads for a term: what follows `path\0`.
@@ -533,70 +623,107 @@ mod tests {
         assert!(json_number_wildcard("2*b").is_none());
         // An escaped wildcard is a literal character.
         assert!(json_number_wildcard("2\\*").is_none());
+        // No integer nor float has these texts.
+        for pattern in ["10.0.*", "2026-11-*", "1.2.3", "007", "-", ".5", "5."] {
+            assert!(json_number_wildcard(pattern).is_none(), "{pattern}");
+        }
+        // Only floats can match.
+        for pattern in ["2.5*", "-0*", "0?"] {
+            let wildcard = json_number_wildcard(pattern).unwrap();
+            assert_eq!(wildcard.integers, IntegerMatches::Never, "{pattern}");
+            assert!(wildcard.floats_can_match, "{pattern}");
+        }
     }
 
     #[test]
-    fn test_int_intervals() {
+    fn test_integer_matches() {
+        use IntegerMatches::{Exactly, Never, Unbounded, Within};
         let pow10 = |exponent: u32| 10i128.pow(exponent);
-        assert_eq!(intervals("2??"), Some(vec![(200, 299)]));
+
+        assert_eq!(integers("2??"), Exactly(vec![(200, 299)]));
         // Up to the u64 maximum, 18446744073709551615.
         let mut expected: Vec<(i128, i128)> =
             (0..19).map(|n| (2 * pow10(n), 3 * pow10(n) - 1)).collect();
-        assert_eq!(intervals("2*"), Some(expected.clone()));
+        assert_eq!(integers("2*"), Exactly(expected.clone()));
         expected.remove(0);
-        assert_eq!(intervals("2?*"), Some(expected));
+        assert_eq!(integers("2?*"), Exactly(expected));
         assert_eq!(
-            intervals("1844674407370955161*"),
-            Some(vec![
+            integers("1844674407370955161*"),
+            Exactly(vec![
                 (1844674407370955161, 1844674407370955161),
                 (18446744073709551610, u64::MAX as i128),
             ])
         );
-        assert_eq!(intervals("4?4"), Some(vec![(400, 499)]));
-        assert_eq!(intervals("0*"), Some(vec![(0, 0)]));
-        assert_eq!(intervals("0?"), Some(vec![]));
-        assert_eq!(intervals("-0*"), Some(vec![]));
-        assert_eq!(intervals("-1?"), Some(vec![(-19, -10)]));
+        assert_eq!(
+            integers("18446744073709551615"),
+            Exactly(vec![(u64::MAX as i128, u64::MAX as i128)])
+        );
+        assert_eq!(integers("0"), Exactly(vec![(0, 0)]));
+        assert_eq!(integers("0*"), Exactly(vec![(0, 0)]));
+        assert_eq!(integers("-1?"), Exactly(vec![(-19, -10)]));
         // Down to the i64 minimum, -9223372036854775808.
         assert_eq!(
-            intervals("-922337203685477580*"),
-            Some(vec![
+            integers("-922337203685477580*"),
+            Exactly(vec![
                 (i64::MIN as i128, -9223372036854775800),
                 (-922337203685477580, -922337203685477580),
             ])
         );
-        assert_eq!(intervals("-*"), Some(vec![(i64::MIN as i128, -1)]));
-        assert_eq!(intervals("2.5*"), Some(vec![]));
-        assert_eq!(intervals("2-*"), Some(vec![]));
-        assert_eq!(intervals("123456789012345678901*"), Some(vec![]));
-        assert_eq!(intervals("*04"), None);
-        assert_eq!(intervals("?0"), None);
+        assert_eq!(integers("-*"), Exactly(vec![(i64::MIN as i128, -1)]));
+
+        // A digit after a wildcard isn't accounted for by the intervals.
+        assert_eq!(integers("4?4"), Within(vec![(400, 499)]));
+        assert!(matches!(integers("1*5"), Within(_)));
+        assert!(matches!(integers("2*0"), Within(_)));
+        assert_eq!(integers("-?"), Within(vec![(i64::MIN as i128, -1)]));
+
+        assert_eq!(integers("*04"), Unbounded);
+        assert_eq!(integers("?0"), Unbounded);
+        assert_eq!(integers("*"), Unbounded);
+
+        for pattern in ["0?", "-0*", "-", "2.5*", "2-*", "123456789012345678901*"] {
+            assert_eq!(integers(pattern), Never, "{pattern}");
+        }
     }
 
     #[test]
-    fn test_exact_int_intervals() {
-        let exact = |pattern: &str| json_number_wildcard(pattern).unwrap().exact_int_intervals;
+    fn test_floats_can_match() {
         for pattern in [
-            "2??",
-            "2*",
-            "2?*",
-            "-1?",
-            "-1*",
-            "-*",
-            "0",
-            "0*",
-            "18446744073709551615",
-            // No integer matches.
-            "0?",
-            "2.5*",
-            "2-*",
-            "123456789012345678901*",
+            "*", "?", "2*", "2??", "1*5", "?.5", "*.5", "2.5", "-0*", "-1.5?", "*-5*", "0?",
         ] {
-            assert!(exact(pattern), "{pattern}");
+            assert!(floats(pattern), "{pattern}");
         }
-        for pattern in ["4?4", "1*5", "2*0", "-?", "-", "*04", "?0", "*"] {
-            assert!(!exact(pattern), "{pattern}");
+        for pattern in [
+            "200",
+            "-12",
+            "10.0.*",
+            "1.2.3",
+            "2026-11-*",
+            "?-5*",
+            ".5",
+            "-.5",
+            "5.",
+            "-",
+        ] {
+            assert!(!floats(pattern), "{pattern}");
         }
+    }
+
+    #[test]
+    fn test_integer_matches_union() {
+        use IntegerMatches::{Exactly, Never, Unbounded, Within};
+        let union = |all: &[IntegerMatches]| IntegerMatches::union(all);
+        assert_eq!(union(&[]), Never);
+        assert_eq!(union(&[Never, Never]), Never);
+        assert_eq!(
+            union(&[Exactly(vec![(300, 399)]), Never, Exactly(vec![(200, 299)])]),
+            Exactly(vec![(200, 299), (300, 399)])
+        );
+        assert_eq!(
+            union(&[Exactly(vec![(200, 299)]), Within(vec![(400, 499)])]),
+            Within(vec![(200, 299), (400, 499)])
+        );
+        assert_eq!(union(&[Exactly(vec![(200, 299)]), Unbounded]), Unbounded);
     }
 
     /// The numbers must match exactly when their `to_string` text matches the regex of the
@@ -638,7 +765,8 @@ mod tests {
             })
             .collect();
         for value in [
-            2.5f64, -12.5, 200.5, 0.0000001, 1.5e-300, 123.456, -0.5, 1e21, 2.0e20,
+            2.5f64, -12.5, 200.5, 0.0000001, 1.5e-300, 123.456, -0.5, 1e21, 2.0e20, 0.5, 10.5,
+            1.25, -5.5, 2026.5, 0.05, -1.5,
         ] {
             cases.push((value.to_string(), number_term_bytes(value)));
         }
@@ -662,6 +790,12 @@ mod tests {
             "*.5",
             "1844674407370955161?",
             "-922337203685477580*",
+            "?.5",
+            "-0*",
+            "0?",
+            "200",
+            "*-5*",
+            "1.2?",
         ]
         .into_iter()
         .map(|pattern| vec![pattern])
@@ -685,6 +819,20 @@ mod tests {
                     expected,
                     "{patterns:?} on {text}"
                 );
+            }
+        }
+
+        // The patterns without a number automaton match no number.
+        for pattern in ["10.0.*", "2026-11-*", "1.2.3", "007", "-", ".5", "5."] {
+            let sub_queries = parse_wildcard_query(pattern);
+            assert!(
+                JsonNumberWildcard::from_sub_queries(&sub_queries).is_none(),
+                "{pattern}"
+            );
+            let regex =
+                Regex::new(&number_regex(&number_pattern_items(&sub_queries).unwrap())).unwrap();
+            for (text, _) in &cases {
+                assert!(!text_matches(&regex, text), "{pattern} on {text}");
             }
         }
     }
@@ -754,6 +902,13 @@ mod tests {
         let (state, num_bytes_read) = run("*04", &number_term_bytes(1000i64));
         assert_eq!(state, JsonNumberWildcardState::Dead);
         assert_eq!(num_bytes_read, 9);
+        // No float has a text without `.`: floats are skipped at their type code.
+        let (state, num_bytes_read) = run("200", &number_term_bytes(200.5f64));
+        assert_eq!(state, JsonNumberWildcardState::Dead);
+        assert_eq!(num_bytes_read, 1);
+        let (state, num_bytes_read) = run("2??", &number_term_bytes(2.5f64));
+        assert_eq!(state, JsonNumberWildcardState::Match);
+        assert_eq!(num_bytes_read, 9);
     }
 
     #[test]
@@ -801,11 +956,7 @@ mod tests {
         let schema = schema_builder.build();
         let tokenizer_manager = create_default_quickwit_tokenizer_manager();
 
-        for (pattern, number, expected) in [
-            ("-1?", -12i64, true),
-            ("-1?", 12i64, false),
-            ("1-*", 15i64, false),
-        ] {
+        for (pattern, number, expected) in [("-1?", -12i64, true), ("-1?", 12i64, false)] {
             let query = WildcardQuery {
                 field: "json.v".to_string(),
                 value: pattern.to_string(),
@@ -822,7 +973,7 @@ mod tests {
                 "{pattern} on {number}"
             );
         }
-        // A float isn't bounded by the integer intervals: the regex alone rejects it.
+        // No number has a `-` after its first character: no number automaton.
         let query = WildcardQuery {
             field: "json.v".to_string(),
             value: "1-*".to_string(),
@@ -830,9 +981,6 @@ mod tests {
             case_insensitive: false,
         };
         let (_field, path, _regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-        let (_, number_wildcard) = query.to_json_number_wildcard(path.as_ref()).unwrap();
-        let automaton = number_wildcard.to_automaton().unwrap();
-        let (state, _) = run_automaton(&automaton, &number_term_bytes(1.5f64));
-        assert_eq!(state, JsonNumberWildcardState::Dead);
+        assert!(query.to_json_number_wildcard(path.as_ref()).is_none());
     }
 }
