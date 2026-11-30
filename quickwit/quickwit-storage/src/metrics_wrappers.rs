@@ -418,6 +418,12 @@ pub struct DownloadMetricsGuard {
     downloaded_bytes: u64,
     kind: DownloadKind,
     status: DownloadStatus,
+    /// The guard is created once the response headers have arrived, right before the body is
+    /// read.
+    started_at: Instant,
+    /// When the body was read to the end. Taken there rather than on drop: the caller may still
+    /// assemble the segments before dropping the guard, which is not transfer time.
+    done_at: Option<Instant>,
 }
 
 impl DownloadMetricsGuard {
@@ -426,6 +432,8 @@ impl DownloadMetricsGuard {
             downloaded_bytes: 0,
             kind,
             status: DownloadStatus::InProgress,
+            started_at: Instant::now(),
+            done_at: None,
         }
     }
 
@@ -434,6 +442,9 @@ impl DownloadMetricsGuard {
     }
 
     pub fn set_status(&mut self, status: DownloadStatus) {
+        if matches!(status, DownloadStatus::Done) {
+            self.done_at = Some(Instant::now());
+        }
         self.status = status;
     }
 }
@@ -457,7 +468,46 @@ impl Drop for DownloadMetricsGuard {
                 .with_label_values([error, self.kind.as_str()])
                 .inc();
         }
+        if let Some(done_at) = self.done_at {
+            record_body_transfer(
+                &self.kind,
+                self.downloaded_bytes,
+                done_at.duration_since(self.started_at),
+            );
+        }
     }
+}
+
+/// Bodies smaller than this are left out of the throughput histogram: their duration is mostly the
+/// wait for the first segment, not streaming.
+const THROUGHPUT_MIN_BODY_NUM_BYTES: u64 = 1 << 20;
+
+/// Records the duration, size and streaming speed of a response body read to the end.
+fn record_body_transfer(kind: &DownloadKind, num_bytes: u64, duration: std::time::Duration) {
+    let kind_label = [kind.as_str()];
+    STORAGE_METRICS
+        .object_storage_get_body_duration_secs
+        .with_label_values(kind_label)
+        .observe(duration.as_secs_f64());
+    STORAGE_METRICS
+        .object_storage_get_body_num_bytes
+        .with_label_values(kind_label)
+        .observe(num_bytes as f64);
+    if let Some(throughput) = body_throughput_bytes_per_sec(num_bytes, duration) {
+        STORAGE_METRICS
+            .object_storage_get_body_throughput_bytes_per_sec
+            .with_label_values(kind_label)
+            .observe(throughput);
+    }
+}
+
+/// The streaming speed of a body, or `None` when it is too small to tell.
+fn body_throughput_bytes_per_sec(num_bytes: u64, duration: std::time::Duration) -> Option<f64> {
+    let duration_secs = duration.as_secs_f64();
+    if num_bytes < THROUGHPUT_MIN_BODY_NUM_BYTES || duration_secs <= 0.0 {
+        return None;
+    }
+    Some(num_bytes as f64 / duration_secs)
 }
 
 /// Track io errors during downloads.
@@ -501,10 +551,10 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let response = ready!(this.tracked.poll(cx));
-        this.metrics_guard.status = match &response {
+        this.metrics_guard.set_status(match &response {
             Ok(_) => DownloadStatus::Done,
             Err(e) => DownloadStatus::Failed(io_error_as_label(e.kind())),
-        };
+        });
         Poll::Ready(response)
     }
 }
@@ -992,5 +1042,75 @@ mod tests {
             .unwrap();
         assert_eq!(coalesced.len(), threshold + 4);
         assert_eq!(&coalesced[threshold..], b"tail");
+    }
+
+    #[test]
+    fn test_body_throughput_ignores_small_or_instant_bodies() {
+        assert_eq!(
+            body_throughput_bytes_per_sec(1024, Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            body_throughput_bytes_per_sec(THROUGHPUT_MIN_BODY_NUM_BYTES, Duration::ZERO),
+            None
+        );
+        // 2 MiB in half a second.
+        assert_eq!(
+            body_throughput_bytes_per_sec(2 << 20, Duration::from_millis(500)),
+            Some(4_194_304.0)
+        );
+    }
+
+    /// The body size and duration of `kind` downloads read to the end, as (count, size sum).
+    /// Other tests download concurrently, so callers only check that their own download was
+    /// added.
+    fn body_size_samples(kind: &str) -> (u64, u64, f64) {
+        let sizes = STORAGE_METRICS
+            .object_storage_get_body_num_bytes
+            .with_label_values([kind]);
+        let durations = STORAGE_METRICS
+            .object_storage_get_body_duration_secs
+            .with_label_values([kind]);
+        (
+            sizes.get_sample_count(),
+            durations.get_sample_count(),
+            sizes.get_sample_sum(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_collect_with_download_metrics_records_body_transfer() {
+        let num_bytes = 2 * THROUGHPUT_MIN_BODY_NUM_BYTES as usize;
+        let (sizes_before, durations_before, size_sum_before) = body_size_samples("slice");
+
+        let body = ByteStream::from(vec![7u8; num_bytes]);
+        let collected = collect_with_download_metrics(body, DownloadKind::Slice, None)
+            .await
+            .unwrap();
+
+        assert_eq!(collected.len(), num_bytes);
+        let (sizes_after, durations_after, size_sum_after) = body_size_samples("slice");
+        assert!(sizes_after > sizes_before);
+        assert!(durations_after > durations_before);
+        assert!(size_sum_after - size_sum_before >= num_bytes as f64);
+    }
+
+    #[tokio::test]
+    async fn test_copy_with_download_metrics_records_body_transfer() {
+        let num_bytes = 2 * THROUGHPUT_MIN_BODY_NUM_BYTES as usize;
+        let (sizes_before, durations_before, size_sum_before) = body_size_samples("object");
+
+        let payload = vec![7u8; num_bytes];
+        let mut reader: &[u8] = &payload;
+        let mut writer: Vec<u8> = Vec::new();
+        let copied = copy_with_download_metrics(&mut reader, &mut writer, DownloadKind::Object)
+            .await
+            .unwrap();
+
+        assert_eq!(copied, num_bytes as u64);
+        let (sizes_after, durations_after, size_sum_after) = body_size_samples("object");
+        assert!(sizes_after > sizes_before);
+        assert!(durations_after > durations_before);
+        assert!(size_sum_after - size_sum_before >= num_bytes as f64);
     }
 }

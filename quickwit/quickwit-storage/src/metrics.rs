@@ -47,6 +47,9 @@ pub struct StorageMetrics {
     pub object_storage_get_object_connections_waiting: IntGaugeVec<1>,
     pub object_storage_download_num_bytes: IntCounterVec<2>,
     pub object_storage_download_errors: IntCounterVec<2>,
+    pub object_storage_get_body_duration_secs: HistogramVec<1>,
+    pub object_storage_get_body_num_bytes: HistogramVec<1>,
+    pub object_storage_get_body_throughput_bytes_per_sec: HistogramVec<1>,
     pub object_storage_upload_num_bytes: IntCounterVec<1>,
 }
 
@@ -159,6 +162,55 @@ impl Default for StorageMetrics {
                 "storage",
                 &[],
                 ["status", "kind"],
+            ),
+            object_storage_get_body_duration_secs: new_histogram_vec(
+                "object_storage_get_body_duration_secs",
+                "Time to read the whole response body of a GetObject, from the response headers \
+                 to the last byte, by kind (`slice` or `object`). Only bodies read to the end. \
+                 Together with object_storage_request_duration (time to first byte), it splits a \
+                 download into waiting and streaming.",
+                "storage",
+                &[],
+                ["kind"],
+                vec![
+                    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0,
+                    120.0,
+                ],
+            ),
+            object_storage_get_body_num_bytes: new_histogram_vec(
+                "object_storage_get_body_num_bytes",
+                "Size of the GetObject response bodies read to the end, by kind (`slice` or \
+                 `object`).",
+                "storage",
+                &[],
+                ["kind"],
+                vec![
+                    16_384.0,
+                    65_536.0,
+                    262_144.0,
+                    1_048_576.0,
+                    4_194_304.0,
+                    16_777_216.0,
+                    67_108_864.0,
+                    268_435_456.0,
+                    1_073_741_824.0,
+                    4_294_967_296.0,
+                ],
+            ),
+            object_storage_get_body_throughput_bytes_per_sec: new_histogram_vec(
+                "object_storage_get_body_throughput_bytes_per_sec",
+                "Streaming speed of one GetObject response body: its size divided by \
+                 object_storage_get_body_duration_secs, by kind (`slice` or `object`). Only \
+                 bodies of at least 1 MiB read to the end: below that, the first segment's \
+                 latency dominates. One request uses one connection, so this is the throughput \
+                 per connection. For `object`, it includes writing to the local split cache.",
+                "storage",
+                &[],
+                ["kind"],
+                // 1 MB/s to 2 GB/s. 125 MB/s is 1 Gbit/s.
+                vec![
+                    1e6, 2e6, 5e6, 10e6, 25e6, 50e6, 75e6, 100e6, 125e6, 250e6, 500e6, 1e9, 2e9,
+                ],
             ),
             object_storage_upload_num_bytes: new_counter_vec(
                 "object_storage_upload_num_bytes",
