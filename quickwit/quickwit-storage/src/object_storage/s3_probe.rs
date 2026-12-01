@@ -142,9 +142,17 @@ impl S3ProbePlan {
                 MAX_REQUEST_TIMEOUT.as_millis()
             );
         }
-        let num_replicas: usize = self.lanes.iter().map(|lane| lane.replicas).sum();
-        if num_replicas > MAX_REPLICAS {
-            bail!("the plan has {num_replicas} replicas, more than the maximum of {MAX_REPLICAS}");
+        // A hedging replica has two connection slots.
+        let num_slots: usize = self
+            .lanes
+            .iter()
+            .map(|lane| lane.replicas * if lane.hedge_after_ms.is_some() { 2 } else { 1 })
+            .sum();
+        if num_slots > MAX_REPLICAS {
+            bail!(
+                "the plan has {num_slots} connection slots (hedging replicas count twice), more \
+                 than the maximum of {MAX_REPLICAS}"
+            );
         }
         for lane in &self.lanes {
             lane.validate()
@@ -193,6 +201,11 @@ pub struct S3ProbeLane {
     /// Pause after each request.
     #[serde(default)]
     pub sleep_ms: u64,
+    /// Hedging: when a request has not completed (body included) after this delay, the replica
+    /// sends the same request, same range, on a second connection of its own. The first of the two
+    /// to complete is reported, the other is cancelled. Unset (default): no hedging.
+    #[serde(default)]
+    pub hedge_after_ms: Option<u64>,
 }
 
 impl S3ProbeLane {
@@ -212,6 +225,9 @@ impl S3ProbeLane {
         }
         for request in &self.requests {
             request.validate()?;
+        }
+        if self.hedge_after_ms == Some(0) {
+            bail!("hedge_after_ms must be at least 1");
         }
         Ok(())
     }
@@ -347,6 +363,12 @@ pub struct LaneSummary {
     pub ttfb_ms: Percentiles,
     /// Body bytes over body reading time, of all requests of the lane, in Mbit/s.
     pub body_mbit_per_sec: f64,
+    /// Requests for which a second copy was sent, and how many of those the copy won.
+    pub hedged: u64,
+    /// Hedged requests completed first by their second copy.
+    pub hedges_won: u64,
+    /// From the start of a request to the end of its body (of the winning copy when hedged).
+    pub total_ms: Percentiles,
 }
 
 /// Percentiles of a duration, in milliseconds.
@@ -381,7 +403,7 @@ impl Percentiles {
     }
 }
 
-const COLUMNS: [&str; 22] = [
+const COLUMNS: [&str; 25] = [
     "lane",
     "replica",
     "iter",
@@ -404,6 +426,9 @@ const COLUMNS: [&str; 22] = [
     "status",
     "outcome",
     "request_id",
+    "total_ms",
+    "hedged",
+    "hedge_won",
 ];
 
 /// One request. Serialized as an array, in the order of [`COLUMNS`].
@@ -445,6 +470,14 @@ pub struct RequestRow {
     status: u16,
     outcome: String,
     request_id: Option<String>,
+    /// From the start of the request to the end of its body, or of the first of the two copies
+    /// of a hedged request to complete.
+    total_ms: f64,
+    /// Whether a second copy of the request was sent (lane `hedge_after_ms`).
+    hedged: bool,
+    /// Whether that second copy completed first. The other columns then describe it, except
+    /// `start_ms`, `headers_ms` and `total_ms`, which count from the start of the first copy.
+    hedge_won: bool,
 }
 
 impl Serialize for RequestRow {
@@ -474,6 +507,9 @@ impl Serialize for RequestRow {
         seq.serialize_element(&self.status)?;
         seq.serialize_element(&self.outcome)?;
         seq.serialize_element(&self.request_id)?;
+        seq.serialize_element(&round(self.total_ms))?;
+        seq.serialize_element(&self.hedged)?;
+        seq.serialize_element(&self.hedge_won)?;
         seq.end()
     }
 }
@@ -996,6 +1032,8 @@ struct ReplicaContext {
     lane: Arc<S3ProbeLane>,
     s3_client: S3Client,
     connector: Arc<ProbeConnector>,
+    /// The second connection slot of a hedging lane.
+    hedge: Option<(S3Client, Arc<ProbeConnector>)>,
     encryption: Option<S3EncryptionConfig>,
     plan_start: Instant,
     plan_deadline: Instant,
@@ -1021,6 +1059,9 @@ struct LaneAccumulator {
     ttfbs_ms: Vec<f64>,
     body_bytes: u64,
     body_time: Duration,
+    hedged: u64,
+    hedges_won: u64,
+    totals_ms: Vec<f64>,
 }
 
 impl RowCollector {
@@ -1040,6 +1081,9 @@ impl RowCollector {
             accumulator.body_bytes += row.bytes;
             accumulator.body_time += Duration::from_secs_f64(body_ms / 1000.0);
         }
+        accumulator.hedged += row.hedged as u64;
+        accumulator.hedges_won += row.hedge_won as u64;
+        accumulator.totals_ms.push(row.total_ms);
         if !self.record {
             return;
         }
@@ -1084,15 +1128,31 @@ async fn run_replica(context: ReplicaContext) {
         let template = &lane.requests[req];
         let range = template.range();
         let start = Instant::now();
-        let attempt = run_request(
-            &context.s3_client,
-            template,
-            range,
-            context.encryption.as_ref(),
-        )
-        .await;
+        let encryption = context.encryption.as_ref();
+        let primary = run_request(&context.s3_client, template, range, encryption);
+        let (attempt, hedged, hedge_won) = match (&context.hedge, lane.hedge_after_ms) {
+            (Some((hedge_client, _)), Some(hedge_after_ms)) => {
+                tokio::pin!(primary);
+                tokio::select! {
+                    attempt = &mut primary => (attempt, false, false),
+                    _ = tokio::time::sleep(Duration::from_millis(hedge_after_ms)) => {
+                        let hedge = run_request(hedge_client, template, range, encryption);
+                        tokio::pin!(hedge);
+                        // The copy that loses is dropped, which closes its connection.
+                        tokio::select! {
+                            attempt = &mut primary => (attempt, true, false),
+                            attempt = &mut hedge => (attempt, true, true),
+                        }
+                    }
+                }
+            }
+            _ => (primary.await, false, false),
+        };
         let end = Instant::now();
-        let connection_info = context.connector.take_last();
+        let connection_info = match (&context.hedge, hedge_won) {
+            (Some((_, hedge_connector)), true) => hedge_connector.take_last(),
+            _ => context.connector.take_last(),
+        };
 
         let since_plan_start = |instant: Instant| millis(instant - context.plan_start);
         let row = RequestRow {
@@ -1121,6 +1181,9 @@ async fn run_replica(context: ReplicaContext) {
             status: connection_info.status.unwrap_or(attempt.status),
             outcome: attempt.outcome,
             request_id: attempt.request_id,
+            total_ms: millis(end - start),
+            hedged,
+            hedge_won,
         };
         context
             .rows
@@ -1183,7 +1246,24 @@ pub async fn run_s3_probe_plan(
             let connector = Arc::new(ProbeConnector::new(shared.clone(), target, keep_alive));
             let s3_client =
                 probe_s3_client(s3_storage_config, connector.clone(), request_timeout).await;
-            replicas.push((lane_index, replica, lane.clone(), s3_client, connector));
+            let hedge = if lane.hedge_after_ms.is_some() {
+                let hedge_connector =
+                    Arc::new(ProbeConnector::new(shared.clone(), target, keep_alive));
+                let hedge_client =
+                    probe_s3_client(s3_storage_config, hedge_connector.clone(), request_timeout)
+                        .await;
+                Some((hedge_client, hedge_connector))
+            } else {
+                None
+            };
+            replicas.push((
+                lane_index,
+                replica,
+                lane.clone(),
+                s3_client,
+                connector,
+                hedge,
+            ));
         }
     }
 
@@ -1214,12 +1294,13 @@ pub async fn run_s3_probe_plan(
     let replica_contexts: Vec<ReplicaContext> = replicas
         .into_iter()
         .map(
-            |(lane_index, replica, lane, s3_client, connector)| ReplicaContext {
+            |(lane_index, replica, lane, s3_client, connector, hedge)| ReplicaContext {
                 lane_index,
                 replica,
                 lane,
                 s3_client,
                 connector,
+                hedge,
                 encryption: s3_storage_config.encryption.clone(),
                 plan_start,
                 plan_deadline,
@@ -1273,6 +1354,9 @@ pub async fn run_s3_probe_plan(
                 requests_per_sec,
                 ttfb_ms: Percentiles::of(accumulator.ttfbs_ms),
                 body_mbit_per_sec,
+                hedged: accumulator.hedged,
+                hedges_won: accumulator.hedges_won,
+                total_ms: Percentiles::of(accumulator.totals_ms),
             }
         })
         .collect();
@@ -1380,6 +1464,8 @@ mod tests {
         SlowDown,
         /// Waits 10 s before answering.
         Hang,
+        /// The first request waits 2 s, the next ones answer at once.
+        SlowFirst,
     }
 
     async fn start_fake_s3(mode: FakeMode) -> (SocketAddr, Arc<AtomicUsize>) {
@@ -1387,49 +1473,58 @@ mod tests {
         let socket_addr = listener.local_addr().unwrap();
         let num_connections = Arc::new(AtomicUsize::new(0));
         let num_connections_clone = num_connections.clone();
+        let num_requests = Arc::new(AtomicUsize::new(0));
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 num_connections_clone.fetch_add(1, Ordering::Relaxed);
+                let num_requests = num_requests.clone();
                 tokio::spawn(async move {
                     let service = hyper::service::service_fn(
-                        move |request: http::Request<hyper::body::Incoming>| async move {
-                            if mode == FakeMode::Hang {
-                                tokio::time::sleep(Duration::from_secs(10)).await;
-                            }
-                            let response = if mode == FakeMode::SlowDown {
-                                http::Response::builder()
+                        move |request: http::Request<hyper::body::Incoming>| {
+                            let num_requests = num_requests.clone();
+                            async move {
+                                let request_index = num_requests.fetch_add(1, Ordering::Relaxed);
+                                if mode == FakeMode::Hang {
+                                    tokio::time::sleep(Duration::from_secs(10)).await;
+                                }
+                                if mode == FakeMode::SlowFirst && request_index == 0 {
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                }
+                                let response = if mode == FakeMode::SlowDown {
+                                    http::Response::builder()
                                     .status(503)
                                     .header("x-amz-request-id", "slow-1")
                                     .body(Full::new(Bytes::from_static(
                                         b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><RequestId>slow-1</RequestId></Error>",
                                     )))
                                     .unwrap()
-                            } else {
-                                let range = request
-                                    .headers()
-                                    .get(http::header::RANGE)
-                                    .and_then(|value| value.to_str().ok())
-                                    .and_then(|value| value.strip_prefix("bytes="))
-                                    .and_then(|value| value.split_once('-'))
-                                    .map(|(start, end)| {
-                                        (
-                                            start.parse::<usize>().unwrap(),
-                                            end.parse::<usize>().unwrap(),
-                                        )
-                                    });
-                                let (status, len) = match range {
-                                    Some((start, end)) => (206, end - start + 1),
-                                    None => (200, 1000),
+                                } else {
+                                    let range = request
+                                        .headers()
+                                        .get(http::header::RANGE)
+                                        .and_then(|value| value.to_str().ok())
+                                        .and_then(|value| value.strip_prefix("bytes="))
+                                        .and_then(|value| value.split_once('-'))
+                                        .map(|(start, end)| {
+                                            (
+                                                start.parse::<usize>().unwrap(),
+                                                end.parse::<usize>().unwrap(),
+                                            )
+                                        });
+                                    let (status, len) = match range {
+                                        Some((start, end)) => (206, end - start + 1),
+                                        None => (200, 1000),
+                                    };
+                                    http::Response::builder()
+                                        .status(status)
+                                        .header("x-amz-request-id", "req-1")
+                                        .header(http::header::CONTENT_LENGTH, len)
+                                        .body(Full::new(Bytes::from(vec![0u8; len])))
+                                        .unwrap()
                                 };
-                                http::Response::builder()
-                                    .status(status)
-                                    .header("x-amz-request-id", "req-1")
-                                    .header(http::header::CONTENT_LENGTH, len)
-                                    .body(Full::new(Bytes::from(vec![0u8; len])))
-                                    .unwrap()
-                            };
-                            Ok::<_, Infallible>(response)
+                                Ok::<_, Infallible>(response)
+                            }
                         },
                     );
                     let _ = hyper::server::conn::http1::Builder::new()
@@ -1607,6 +1702,39 @@ mod tests {
         );
         assert_eq!(column(&report, "status"), vec![serde_json::json!(0); 2]);
         assert!(column(&report, "ttfb_ms")[0].is_null());
+
+        // Hedging: the first request hangs, its copy sent after 200 ms wins; the next request
+        // answers before the hedging delay and is not hedged.
+        let (socket_addr, _) = start_fake_s3(FakeMode::SlowFirst).await;
+        let config = storage_config(socket_addr);
+        let report = run_s3_probe_plan(
+            &config,
+            plan(vec![lane(
+                socket_addr,
+                serde_json::json!({"count": 2, "hedge_after_ms": 200}),
+            )]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.lanes[0].outcomes.get("ok"), Some(&2));
+        assert_eq!(report.lanes[0].hedged, 1);
+        assert_eq!(report.lanes[0].hedges_won, 1);
+        assert_eq!(
+            column(&report, "hedged"),
+            vec![serde_json::json!(true), serde_json::json!(false)]
+        );
+        assert_eq!(
+            column(&report, "hedge_won"),
+            vec![serde_json::json!(true), serde_json::json!(false)]
+        );
+        let total_ms = column(&report, "total_ms")[0].as_f64().unwrap();
+        assert!((200.0..1500.0).contains(&total_ms), "{total_ms}");
+        assert_eq!(column(&report, "bytes")[0], serde_json::json!(100));
+        let bad_hedge = lane(socket_addr, serde_json::json!({"hedge_after_ms": 0}));
+        let error = run_s3_probe_plan(&config, plan(vec![bad_hedge]))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("hedge_after_ms"));
 
         // Plans that cannot run as asked are rejected.
         let mut late_plan = plan(vec![lane(socket_addr, serde_json::json!({"count": 1}))]);
