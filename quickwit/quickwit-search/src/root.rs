@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -41,6 +41,7 @@ use quickwit_proto::search::{
 use quickwit_proto::types::{DocMappingUid, IndexUid, SplitId};
 use quickwit_query::query_ast::{
     BoolQuery, QueryAst, QueryAstVisitor, RangeQuery, TermQuery, TermSetQuery,
+    rewrite_always_present_fields,
 };
 use serde::{Deserialize, Serialize};
 use tantivy::TantivyError;
@@ -214,6 +215,8 @@ fn validate_request_and_build_metadata(
     // Serialized doc mappers of the doc mappings that passed validation, keyed by
     // `doc_mapping_validation_key`.
     let mut validated_doc_mapper_strs: HashMap<String, String> = HashMap::new();
+    // Fields flagged as `always_present` in all the doc mappings validated so far.
+    let mut always_present_field_names_opt: Option<BTreeSet<String>> = None;
 
     for index_metadata in indexes_metadata {
         let doc_mapping = without_doc_mapping_uid(&index_metadata.index_config.doc_mapping);
@@ -235,6 +238,14 @@ fn validate_request_and_build_metadata(
                 let doc_mapper_str = serde_json::to_string(&doc_mapper).map_err(|err| {
                     SearchError::Internal(format!("failed to serialize doc mapper. cause: {err}"))
                 })?;
+                let always_present_field_names = doc_mapper.always_present_field_names();
+                always_present_field_names_opt = Some(match always_present_field_names_opt {
+                    Some(names) => names
+                        .intersection(always_present_field_names)
+                        .cloned()
+                        .collect(),
+                    None => always_present_field_names.clone(),
+                });
                 entry.insert(doc_mapper_str).clone()
             }
         };
@@ -253,6 +264,17 @@ fn validate_request_and_build_metadata(
             "resolved query AST must be present. this should never happen".to_string(),
         )
     })?;
+    // Done after validation so that errors don't depend on the flag. When a field is only
+    // flagged in some of the indexes, the leaves still rewrite the query for those.
+    let always_present_field_names = always_present_field_names_opt.unwrap_or_default();
+    let query_ast_resolved = if always_present_field_names.is_empty() {
+        query_ast_resolved
+    } else {
+        rewrite_always_present_fields(query_ast_resolved, |field_name| {
+            always_present_field_names.contains(field_name)
+        })
+        .0
+    };
 
     Ok(RequestMetadata {
         timestamp_field_opt,
@@ -753,8 +775,7 @@ pub fn is_metadata_count_request(request: &SearchRequest) -> bool {
 ///
 /// The passed query_ast should match the serialized on in request.
 pub fn is_metadata_count_request_with_ast(query_ast: &QueryAst, request: &SearchRequest) -> bool {
-    // TODO detect Cache(MatchAll), Boost(MatchAll) and Bool{must/should:MatchAll}
-    if query_ast != &QueryAst::MatchAll {
+    if !query_ast.matches_all_docs() {
         return false;
     }
     if request.max_hits != 0 {
@@ -2235,6 +2256,59 @@ mod tests {
                 .leaf_requests
                 .iter()
                 .all(|leaf_request_ref| leaf_request_ref.doc_mapper_ord == 0)
+        );
+    }
+
+    #[test]
+    fn test_validate_request_and_build_metadatas_always_present_fields() {
+        let index_metadata_with_flag = |index_id: &str, always_present: bool| {
+            let mut index_metadata =
+                index_metadata_for_multi_indexes_test(index_id, &format!("ram:///{index_id}"));
+            let doc_mapping_json = format!(
+                r#"{{
+                "mode": "lenient",
+                "field_mappings": [
+                    {{"name": "timestamp", "type": "datetime", "fast": true}},
+                    {{"name": "body", "type": "text", "stored": true}},
+                    {{"name": "level", "type": "u64", "fast": true, "always_present": {always_present}}}
+                ],
+                "timestamp_field": "timestamp"
+            }}"#
+            );
+            index_metadata.index_config.doc_mapping =
+                serde_json::from_str(&doc_mapping_json).unwrap();
+            index_metadata
+        };
+        let resolved_query_ast = |indexes_metadata: &[IndexMetadata]| {
+            let search_request = quickwit_proto::search::SearchRequest {
+                index_id_patterns: vec!["test-index-*".to_string()],
+                query_ast: qast_json_helper("level:* AND body:test", &[]),
+                max_hits: 10,
+                ..Default::default()
+            };
+            validate_request_and_build_metadata(indexes_metadata, &search_request)
+                .unwrap()
+                .query_ast_resolved
+        };
+        let rewritten_query_ast = QueryAst::Bool(BoolQuery {
+            must: vec![QueryAst::MatchAll, qast_helper("body:test", &[])],
+            ..Default::default()
+        });
+
+        let flagged_everywhere = [
+            index_metadata_with_flag("test-index-1", true),
+            index_metadata_with_flag("test-index-2", true),
+        ];
+        assert_eq!(resolved_query_ast(&flagged_everywhere), rewritten_query_ast);
+
+        // The leaves of the index with the flag still rewrite the query.
+        let flagged_in_one_index = [
+            index_metadata_with_flag("test-index-1", true),
+            index_metadata_with_flag("test-index-2", false),
+        ];
+        assert_eq!(
+            resolved_query_ast(&flagged_in_one_index),
+            qast_helper("level:* AND body:test", &[])
         );
     }
 

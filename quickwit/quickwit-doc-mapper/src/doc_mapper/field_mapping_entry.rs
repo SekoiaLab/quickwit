@@ -96,6 +96,11 @@ pub struct QuickwitNumericOptions {
     pub coerce: bool,
     #[serde(default)]
     pub output_format: NumericOutputFormat,
+    /// If true, every document is expected to have exactly one value for this field.
+    /// This is not checked at indexing; search relies on it to skip work.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "quickwit_common::is_false")]
+    pub always_present: bool,
 }
 
 impl Default for QuickwitNumericOptions {
@@ -107,6 +112,7 @@ impl Default for QuickwitNumericOptions {
             fast: false,
             coerce: true,
             output_format: NumericOutputFormat::default(),
+            always_present: false,
         }
     }
 }
@@ -123,6 +129,11 @@ pub struct QuickwitBoolOptions {
     pub indexed: bool,
     #[serde(default)]
     pub fast: bool,
+    /// If true, every document is expected to have exactly one value for this field.
+    /// This is not checked at indexing; search relies on it to skip work.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "quickwit_common::is_false")]
+    pub always_present: bool,
 }
 
 impl Default for QuickwitBoolOptions {
@@ -132,6 +143,7 @@ impl Default for QuickwitBoolOptions {
             indexed: true,
             stored: true,
             fast: false,
+            always_present: false,
         }
     }
 }
@@ -159,6 +171,11 @@ pub struct QuickwitBytesOptions {
     /// Output format of the bytes field.
     #[serde(default)]
     pub output_format: BinaryFormat,
+    /// If true, every document is expected to have exactly one value for this field.
+    /// This is not checked at indexing; search relies on it to skip work.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "quickwit_common::is_false")]
+    pub always_present: bool,
 }
 
 impl Default for QuickwitBytesOptions {
@@ -170,6 +187,7 @@ impl Default for QuickwitBytesOptions {
             fast: false,
             input_format: BinaryFormat::default(),
             output_format: BinaryFormat::default(),
+            always_present: false,
         }
     }
 }
@@ -252,6 +270,11 @@ pub struct QuickwitIpAddrOptions {
     pub indexed: bool,
     #[serde(default)]
     pub fast: bool,
+    /// If true, every document is expected to have exactly one value for this field.
+    /// This is not checked at indexing; search relies on it to skip work.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "quickwit_common::is_false")]
+    pub always_present: bool,
 }
 
 impl Default for QuickwitIpAddrOptions {
@@ -261,6 +284,7 @@ impl Default for QuickwitIpAddrOptions {
             indexed: true,
             stored: true,
             fast: false,
+            always_present: false,
         }
     }
 }
@@ -452,6 +476,11 @@ pub struct QuickwitTextOptions {
     pub stored: bool,
     #[serde(default)]
     pub fast: FastFieldOptions,
+    /// If true, every document is expected to have exactly one value for this field.
+    /// This is not checked at indexing; search relies on it to skip work.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "quickwit_common::is_false")]
+    pub always_present: bool,
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -517,6 +546,7 @@ impl Default for QuickwitTextOptions {
             indexing_options: Some(TextIndexingOptions::default()),
             stored: true,
             fast: FastFieldOptions::default(),
+            always_present: false,
         }
     }
 }
@@ -724,8 +754,20 @@ fn deserialize_mapping_type(
 ) -> anyhow::Result<FieldMappingType> {
     let (typ, cardinality) = match quickwit_field_type {
         QuickwitFieldType::Simple(typ) => (typ, Cardinality::SingleValued),
-        QuickwitFieldType::Array(typ) => (typ, Cardinality::MultiValued),
+        QuickwitFieldType::Array(typ) => {
+            if json.get("always_present") == Some(&JsonValue::Bool(true)) {
+                bail!("`always_present` is only allowed on single-valued fields, not on arrays");
+            }
+            (typ, Cardinality::MultiValued)
+        }
         QuickwitFieldType::Object => {
+            // `QuickwitObjectOptions` accepts unknown keys, so the flag would be silently ignored.
+            if json.get("always_present") == Some(&JsonValue::Bool(true)) {
+                bail!(
+                    "`always_present` is not allowed on objects, set it on their sub-fields \
+                     instead"
+                );
+            }
             let object_options: QuickwitObjectOptions = serde_json::from_value(json)?;
             if object_options.field_mappings.is_empty() {
                 anyhow::bail!("object type must have at least one field mapping");
@@ -1334,7 +1376,8 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "error while parsing field `my_field_name`: unknown field `tokenizer`, expected one \
-             of `description`, `stored`, `indexed`, `fast`, `coerce`, `output_format`"
+             of `description`, `stored`, `indexed`, `fast`, `coerce`, `output_format`, \
+             `always_present`"
         );
     }
 
@@ -1426,7 +1469,8 @@ mod tests {
             .unwrap_err()
             .to_string(),
             "error while parsing field `my_field_name`: unknown field `tokenizer`, expected one \
-             of `description`, `stored`, `indexed`, `fast`, `coerce`, `output_format`"
+             of `description`, `stored`, `indexed`, `fast`, `coerce`, `output_format`, \
+             `always_present`"
         );
     }
 

@@ -50,6 +50,22 @@ pub enum LeafType {
     Text(QuickwitTextOptions),
 }
 
+impl LeafType {
+    fn always_present(&self) -> bool {
+        match self {
+            LeafType::Bool(options) => options.always_present,
+            LeafType::Bytes(options) => options.always_present,
+            LeafType::DateTime(options) => options.always_present,
+            LeafType::F64(options) | LeafType::I64(options) | LeafType::U64(options) => {
+                options.always_present
+            }
+            LeafType::IpAddr(options) => options.always_present,
+            LeafType::Json(_) => false,
+            LeafType::Text(options) => options.always_present,
+        }
+    }
+}
+
 enum MapOrArrayIter {
     Array(std::vec::IntoIter<JsonValue>),
     Map(serde_json::map::IntoIter),
@@ -810,6 +826,26 @@ impl MappingNode {
     pub fn insert(&mut self, path: &str, node: MappingTree) {
         self.branches_order.push(path.to_string());
         self.branches.insert(path.to_string(), node);
+    }
+
+    /// Returns the fields flagged as `always_present`, in this node and its children.
+    pub fn always_present_fields(&self) -> Vec<Field> {
+        let mut fields = Vec::new();
+        self.collect_always_present_fields(&mut fields);
+        fields
+    }
+
+    fn collect_always_present_fields(&self, fields: &mut Vec<Field>) {
+        for child_tree in self.branches.values() {
+            match child_tree {
+                MappingTree::Leaf(leaf) => {
+                    if leaf.typ.always_present() {
+                        fields.push(leaf.field);
+                    }
+                }
+                MappingTree::Node(node) => node.collect_always_present_fields(fields),
+            }
+        }
     }
 
     pub fn ordered_field_mapping_entries(&self) -> Vec<FieldMappingEntry> {

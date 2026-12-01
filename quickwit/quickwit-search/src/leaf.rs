@@ -35,7 +35,7 @@ use quickwit_proto::search::{
 use quickwit_query::JsonPath;
 use quickwit_query::query_ast::{
     BoolQuery, CacheNode, JsonNumberWildcardAutomaton, QueryAst, QueryAstTransformer, RangeQuery,
-    TermQuery,
+    TermQuery, rewrite_always_present_fields,
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
@@ -722,6 +722,32 @@ async fn leaf_search_single_split(
     } else {
         Ok(None)
     }
+}
+
+/// Replaces the exists queries on the fields flagged as `always_present` with `MatchAll`.
+///
+/// The root only does it when the field is flagged in all the searched indexes.
+fn rewrite_always_present_fields_in_request(
+    request: Arc<SearchRequest>,
+    doc_mapper: &DocMapper,
+) -> Arc<SearchRequest> {
+    if doc_mapper.always_present_field_names().is_empty() {
+        return request;
+    }
+    let Ok(query_ast) = serde_json::from_str::<QueryAst>(&request.query_ast) else {
+        // Leave the error to the per-split search, which reports it as failed splits.
+        return request;
+    };
+    let (rewritten_query_ast, is_rewritten) =
+        rewrite_always_present_fields(query_ast, |field_name| {
+            doc_mapper.is_always_present(field_name)
+        });
+    if !is_rewritten {
+        return request;
+    }
+    let mut request = Arc::unwrap_or_clone(request);
+    request.query_ast = serde_json::to_string(&rewritten_query_ast).unwrap();
+    Arc::new(request)
 }
 
 /// Rewrite a request removing parts which incur additional download or computation with no
@@ -1515,6 +1541,7 @@ pub async fn single_doc_mapping_leaf_search(
         "single doc mapping leaf started"
     );
 
+    let request = rewrite_always_present_fields_in_request(request, &doc_mapper);
     let split_filter = CanSplitDoBetter::from_request(&request, doc_mapper.timestamp_field_name());
     let split_with_req = split_filter.optimize(request.clone(), splits)?;
 
@@ -1808,6 +1835,21 @@ mod tests {
         assert!(!is_wrapped(storage_applying(Some(timeout_policy))));
         // The storage applies no timeout policy.
         assert!(is_wrapped(storage_applying(None)));
+    }
+
+    #[test]
+    fn test_rewrite_always_present_fields_in_request_keeps_unparsable_query() {
+        let doc_mapper: DocMapper = serde_json::from_str(
+            r#"{"field_mappings": [{"name": "level", "type": "text", "always_present": true}]}"#,
+        )
+        .unwrap();
+        let request = Arc::new(SearchRequest {
+            query_ast: "not a query ast".to_string(),
+            ..Default::default()
+        });
+        let rewritten_request =
+            rewrite_always_present_fields_in_request(request.clone(), &doc_mapper);
+        assert!(Arc::ptr_eq(&rewritten_request, &request));
     }
 
     fn bool_filter(ast: impl Into<QueryAst>) -> QueryAst {

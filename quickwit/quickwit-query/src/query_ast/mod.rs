@@ -24,6 +24,7 @@ mod cache_node;
 mod field_presence;
 mod full_text_query;
 mod json_number_wildcard;
+mod match_all;
 mod phrase_prefix_query;
 mod range_query;
 mod regex_query;
@@ -42,6 +43,7 @@ pub use full_text_query::{FullTextMode, FullTextParams, FullTextQuery};
 pub use json_number_wildcard::{
     JsonNumberWildcard, JsonNumberWildcardAutomaton, JsonNumberWildcardState,
 };
+pub use match_all::rewrite_always_present_fields;
 pub use phrase_prefix_query::PhrasePrefixQuery;
 pub use range_query::RangeQuery;
 pub use regex_query::{AutomatonQuery, JsonPathPrefix, RegexQuery};

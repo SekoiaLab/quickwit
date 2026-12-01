@@ -137,6 +137,7 @@ fast:
 | `record`    | Describes the amount of information indexed, choices between `basic`, `freq` and `position` | `basic` |
 | `fieldnorms` | Whether to store fieldnorms for the field. Fieldnorms are required to calculate the BM25 Score of the document. | `false` |
 | `fast`     | Whether value is stored in a fast field. The fast field will contain the term ids and the dictionary. The default behaviour for `true` is to store the original text unchanged. The normalizers on the fast field is separately configured. It can be configured via `normalizer: lowercase`. ([See normalizers](#description-of-available-normalizers)) for a list of available normalizers. | `false` |
+| `always_present` | Whether every document has exactly one value for this field. Lets searches skip work on this field, see [Always present fields](#always-present-fields). Not allowed on arrays. | `false` |
 
 ##### Description of available tokenizers
 
@@ -196,6 +197,7 @@ fast: true
 | `fast`          | Whether the field values are stored in a fast field. | `false` |
 | `coerce`        | Whether to convert numbers passed as strings to integers or floats. | `true` |
 | `output_format` | JSON type used to return numbers in search results. Possible values are `number` or `string`. | `number` |
+| `always_present` | Whether every document has exactly one value for this field. Lets searches skip work on this field, see [Always present fields](#always-present-fields). Not allowed on arrays. | `false` |
 
 #### `datetime` type
 
@@ -268,6 +270,7 @@ fast_precision: milliseconds
 | `indexed`       | Whether the field values are indexed | `true` |
 | `fast`          | Whether the field values are stored in a fast field | `false` |
 | `fast_precision`     | The precision (`seconds`, `milliseconds`, `microseconds`, or `nanoseconds`) used to store the fast values. | `seconds` |
+| `always_present` | Whether every document has exactly one value for this field. Lets searches skip work on this field, see [Always present fields](#always-present-fields). Not allowed on arrays. | `false` |
 
 #### `bool` type
 
@@ -292,6 +295,7 @@ fast: true
 | `stored`    | Whether value is stored in the document store | `true` |
 | `indexed`   | Whether value is indexed | `true` |
 | `fast`      | Whether value is stored in a fast field | `false` |
+| `always_present` | Whether every document has exactly one value for this field. Lets searches skip work on this field, see [Always present fields](#always-present-fields). Not allowed on arrays. | `false` |
 
 #### `ip` type
 
@@ -314,6 +318,7 @@ fast: true
 | `stored`    | Whether value is stored in the document store | `true` |
 | `indexed`   | Whether value is indexed | `true` |
 | `fast`      | Whether value is stored in a fast field | `false` |
+| `always_present` | Whether every document has exactly one value for this field. Lets searches skip work on this field, see [Always present fields](#always-present-fields). Not allowed on arrays. | `false` |
 
 
 #### `bytes` type
@@ -341,6 +346,7 @@ output_format: hex
 | `fast`     | Whether value is stored in a fast field. Only on 1:1 cardinality, not supported on `array<bytes>` fields | `false` |
 | `input_format`   | Encoding used to represent input bytes, either `hex` or `base64` | `base64` |
 | `output_format`   |  Encoding used to represent bytes in search results, either `hex` or `base64` | `base64` |
+| `always_present` | Whether every document has exactly one value for this field. Lets searches skip work on this field, see [Always present fields](#always-present-fields). Not allowed on arrays. | `false` |
 
 #### `json` type
 
@@ -586,6 +592,24 @@ For field names containing the `.` character, you will need to escape it when re
 ### Behavior with null values or missing fields
 
 Fields with `null` or missing fields in your JSON document will be silently ignored when indexing.
+
+### Always present fields
+
+Setting `always_present: true` on a field states that every document has exactly one non-null value for it. Searches then skip the work that this makes useless:
+
+- an exists query on the field (`field:*`) matches all documents without reading the field. Counting the documents matching only such queries can be answered from the split metadata, without opening the splits. This is done by the root when the request has no timestamp bounds, and by the leaves for each split entirely within the bounds. It does not apply to requests with aggregations or snippets.
+
+When searching several indexes at once, the root rewrites `field:*` only when the field is flagged in all of them; the leaves still rewrite it for the indexes where it is flagged.
+
+Quickwit does not check this at indexing: documents missing the field are indexed as usual, and are wrongly matched by `field:*`. The flag applies to all the splits of the index, including the splits indexed before it was set.
+
+Only the search API relies on the flag. Search stream and delete tasks still check whether each document has the field, so they can disagree with the search API on documents missing it.
+
+The scores change too: documents matching `field:*` get the constant score of a query matching all documents.
+
+:::warning
+Older versions of Quickwit reject index configs containing `always_present`. Set it only once every node of the cluster runs a version supporting it, and remove it from all the doc mappings before downgrading.
+:::
 
 ## Indexing settings
 
