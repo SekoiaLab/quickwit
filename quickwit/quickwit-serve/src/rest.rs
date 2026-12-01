@@ -270,6 +270,13 @@ pub(crate) async fn start_rest_server(
         quickwit_services.env_filter_reload_fn.clone(),
         quickwit_services.metastore_client.clone(),
         quickwit_services.storage_resolver.clone(),
+        quickwit_services.node_config.node_id.to_string(),
+        quickwit_services
+            .node_config
+            .storage_configs
+            .find_s3()
+            .cloned()
+            .unwrap_or_default(),
     )
     .boxed();
 

@@ -252,7 +252,7 @@ impl fmt::Debug for S3CompatibleObjectStorage {
     }
 }
 
-fn get_credentials_provider(
+pub(super) fn get_credentials_provider(
     s3_storage_config: &S3StorageConfig,
 ) -> Option<SharedCredentialsProvider> {
     match (
@@ -269,7 +269,7 @@ fn get_credentials_provider(
     }
 }
 
-fn get_region(s3_storage_config: &S3StorageConfig) -> Option<Region> {
+pub(super) fn get_region(s3_storage_config: &S3StorageConfig) -> Option<Region> {
     s3_storage_config.region.clone().map(|region| {
         info!(region=%region, "using S3 region defined in storage config");
         Region::new(region)

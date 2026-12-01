@@ -206,6 +206,7 @@ reqwest-retry = "0.8"
 rust-embed = "8.9"
 rustc-hash = "2.1"
 rustls = "0.23"
+rustls-native-certs = "0.8"
 rustls-pemfile = "2.2"
 sea-query = { version = "0.32" }
 sea-query-binder = { version = "0.7", features = [

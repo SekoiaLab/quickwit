@@ -19,6 +19,7 @@ mod heap_prof;
 mod log_level;
 #[cfg_attr(not(feature = "pprof"), path = "pprof_disabled.rs")]
 mod pprof;
+mod s3_probe;
 mod server;
 mod split;
 
@@ -27,8 +28,10 @@ use heap_prof::heap_prof_handlers;
 use log_level::log_level_handler;
 use pprof::pprof_handlers;
 use quickwit_cluster::Cluster;
+use quickwit_config::S3StorageConfig;
 use quickwit_proto::metastore::MetastoreServiceClient;
 use quickwit_storage::StorageResolver;
+use s3_probe::s3_probe_handlers;
 pub(crate) use server::DeveloperApiServer;
 pub(crate) use split::SplitDownloadLayer;
 use split::split_space_usage_handler;
@@ -58,6 +61,8 @@ pub(crate) fn developer_api_routes(
     env_filter_reload_fn: EnvFilterReloadFn,
     metastore: MetastoreServiceClient,
     storage_resolver: StorageResolver,
+    node_id: String,
+    s3_storage_config: S3StorageConfig,
 ) -> impl Filter<Extract = (impl warp::Reply,), Error = Rejection> + Clone {
     warp::path!("api" / "developer" / ..)
         .and(
@@ -65,7 +70,8 @@ pub(crate) fn developer_api_routes(
                 .or(log_level_handler(env_filter_reload_fn.clone()).boxed())
                 .or(pprof_handlers())
                 .or(heap_prof_handlers())
-                .or(split_space_usage_handler(metastore, storage_resolver).boxed()),
+                .or(split_space_usage_handler(metastore, storage_resolver).boxed())
+                .or(s3_probe_handlers(node_id, s3_storage_config).boxed()),
         )
         .recover(recover_fn)
 }

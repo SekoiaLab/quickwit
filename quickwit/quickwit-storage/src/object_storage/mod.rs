@@ -19,6 +19,7 @@ pub use self::s3_compatible_storage::S3CompatibleObjectStorage;
 pub use self::s3_compatible_storage_resolver::{S3CompatibleObjectStorageFactory, S3NodeOptions};
 
 mod policy;
+pub mod s3_probe;
 pub use crate::object_storage::policy::MultiPartPolicy;
 
 mod s3_compatible_storage_resolver;
