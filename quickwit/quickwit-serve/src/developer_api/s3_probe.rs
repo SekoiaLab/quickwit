@@ -15,8 +15,8 @@
 //! `/api/developer/s3-probe`: runs a plan of S3 requests from this node and reports how each
 //! request was served. See [`quickwit_storage::s3_probe`].
 //!
-//! The plan runs with the node's S3 credentials and can open thousands of connections, so the
-//! endpoint is disabled unless `QW_ENABLE_DEVELOPER_S3_PROBE=true`.
+//! The plan runs with the node's S3 credentials and can open thousands of connections. The
+//! endpoint is enabled by default; `QW_ENABLE_DEVELOPER_S3_PROBE=false` disables it.
 
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ const ENABLE_ENV_VAR: &str = "QW_ENABLE_DEVELOPER_S3_PROBE";
 const MAX_PLAN_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 fn is_enabled() -> bool {
-    quickwit_common::get_bool_from_env(ENABLE_ENV_VAR, false)
+    quickwit_common::get_bool_from_env(ENABLE_ENV_VAR, true)
 }
 
 fn error_reply(status_code: StatusCode, message: String) -> warp::reply::Response {
@@ -48,7 +48,7 @@ fn error_reply(status_code: StatusCode, message: String) -> warp::reply::Respons
 fn disabled_reply() -> warp::reply::Response {
     error_reply(
         StatusCode::FORBIDDEN,
-        format!("the S3 probe is disabled on this node, set `{ENABLE_ENV_VAR}=true` to enable it"),
+        format!("the S3 probe is disabled on this node by `{ENABLE_ENV_VAR}=false`"),
     )
 }
 
