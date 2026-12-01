@@ -48,6 +48,11 @@ pub struct QuickwitDateTimeOptions {
 
     #[serde(default)]
     pub fast: bool,
+    /// If true, every document is expected to have exactly one value for this field.
+    /// This is not checked at indexing; search relies on it to skip work.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "quickwit_common::is_false")]
+    pub always_present: bool,
 }
 
 impl Default for QuickwitDateTimeOptions {
@@ -60,6 +65,7 @@ impl Default for QuickwitDateTimeOptions {
             indexed: true,
             stored: true,
             fast: false,
+            always_present: false,
         }
     }
 }
@@ -219,6 +225,7 @@ mod tests {
             indexed: true,
             fast: true,
             stored: false,
+            always_present: false,
         };
         assert_eq!(date_time_options, expected_date_time_options);
     }
@@ -289,6 +296,7 @@ mod tests {
             indexed: true,
             fast: true,
             stored: false,
+            always_present: false,
         };
         assert_eq!(date_time_options, expected_date_time_options);
     }
