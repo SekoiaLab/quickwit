@@ -1139,6 +1139,7 @@ async fn test_search_util(test_sandbox: &TestSandbox, query: &str) -> Vec<u32> {
         agg_limits,
         1.0,
         QueryRemainingCost::new(0),
+        None,
     )
     .await
     .unwrap();
@@ -1148,6 +1149,163 @@ async fn test_search_util(test_sandbox: &TestSandbox, query: &str) -> Vec<u32> {
         .into_iter()
         .map(|partial_hit| partial_hit.doc_id)
         .collect::<Vec<u32>>()
+}
+
+/// Returns the tag advisor counters of the `kind` field. No other test exports counts for it.
+fn kind_tag_advisor_counts() -> crate::tag_advisor::FieldCounts {
+    let get = |counter_vec: &quickwit_common::metrics::IntCounterVec<1>| {
+        counter_vec.with_label_values(["kind"]).get()
+    };
+    crate::tag_advisor::FieldCounts {
+        queries: get(&SEARCH_METRICS.tag_advisor_queries_total),
+        evaluated_splits: get(&SEARCH_METRICS.tag_advisor_evaluated_splits_total),
+        prunable_splits: get(&SEARCH_METRICS.tag_advisor_prunable_splits_total),
+        untaggable_splits: get(&SEARCH_METRICS.tag_advisor_untaggable_splits_total),
+        unevaluated_splits: get(&SEARCH_METRICS.tag_advisor_unevaluated_splits_total),
+    }
+}
+
+/// Runs a leaf search on all the splits of the sandbox with a tag advisor, and returns how much
+/// it increased the counters of the `kind` field.
+async fn leaf_tag_advisor_counts(
+    test_sandbox: &TestSandbox,
+    searcher_context: &Arc<SearcherContext>,
+    query: &str,
+) -> crate::tag_advisor::FieldCounts {
+    let splits = test_sandbox
+        .metastore()
+        .list_splits(ListSplitsRequest::try_from_index_uid(test_sandbox.index_uid()).unwrap())
+        .await
+        .unwrap()
+        .collect_splits()
+        .await
+        .unwrap();
+    let splits_offsets: Vec<_> = splits
+        .into_iter()
+        .map(|split| extract_split_and_footer_offsets(&split.split_metadata))
+        .collect();
+    let query_ast = qast_helper(query, &[]);
+    let request = Arc::new(SearchRequest {
+        index_id_patterns: vec![test_sandbox.index_uid().index_id.to_string()],
+        query_ast: serde_json::to_string(&query_ast).unwrap(),
+        max_hits: 100,
+        ..Default::default()
+    });
+    let doc_mapper = test_sandbox.doc_mapper();
+    let tag_advisor =
+        crate::tag_advisor::LeafTagAdvisor::new(&doc_mapper, &query_ast, splits_offsets.len())
+            .unwrap();
+    let counts_before = kind_tag_advisor_counts();
+    let agg_limits = searcher_context.get_aggregation_limits();
+    single_doc_mapping_leaf_search(
+        searcher_context.clone(),
+        request,
+        test_sandbox.storage(),
+        splits_offsets,
+        doc_mapper,
+        agg_limits,
+        1.0,
+        QueryRemainingCost::new(0),
+        Some(tag_advisor),
+    )
+    .await
+    .unwrap();
+
+    let counts_after = kind_tag_advisor_counts();
+    crate::tag_advisor::FieldCounts {
+        queries: counts_after.queries - counts_before.queries,
+        evaluated_splits: counts_after.evaluated_splits - counts_before.evaluated_splits,
+        prunable_splits: counts_after.prunable_splits - counts_before.prunable_splits,
+        untaggable_splits: counts_after.untaggable_splits - counts_before.untaggable_splits,
+        unevaluated_splits: counts_after.unevaluated_splits - counts_before.unevaluated_splits,
+    }
+}
+
+#[tokio::test]
+async fn test_leaf_tag_advisor_on_splits() -> anyhow::Result<()> {
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: kind
+                type: text
+                tokenizer: raw
+              - name: body
+                type: text
+        "#;
+    let test_sandbox =
+        TestSandbox::create("leaf-tag-advisor-on-splits", doc_mapping_yaml, "{}", &[]).await?;
+    for kind in ["alert", "event", "incident"] {
+        let docs: Vec<JsonValue> = (0..5)
+            .map(|i| json!({"kind": kind, "body": format!("doc {i}")}))
+            .collect();
+        test_sandbox.add_documents(docs).await?;
+    }
+    // A split with more distinct values than a tag field can record: the packager limit is 6 in
+    // tests.
+    let docs: Vec<JsonValue> = (0..10)
+        .map(|i| json!({"kind": format!("kind-{i}")}))
+        .collect();
+    test_sandbox.add_documents(docs).await?;
+
+    let new_searcher_context =
+        || Arc::new(SearcherContext::new(SearcherConfig::default(), None, None));
+
+    // A single term, warmed up on its own.
+    let searcher_context = new_searcher_context();
+    assert_eq!(
+        leaf_tag_advisor_counts(&test_sandbox, &searcher_context, "kind:alert",).await,
+        crate::tag_advisor::FieldCounts {
+            queries: 0,
+            evaluated_splits: 4,
+            prunable_splits: 2,
+            untaggable_splits: 1,
+            unevaluated_splits: 0,
+        }
+    );
+    // The same request again is answered from the leaf cache: no split is evaluated.
+    assert_eq!(
+        leaf_tag_advisor_counts(&test_sandbox, &searcher_context, "kind:alert",).await,
+        crate::tag_advisor::FieldCounts {
+            queries: 0,
+            evaluated_splits: 0,
+            prunable_splits: 0,
+            untaggable_splits: 0,
+            unevaluated_splits: 4,
+        }
+    );
+    // Three terms, warmed up as a term set automaton.
+    assert_eq!(
+        leaf_tag_advisor_counts(
+            &test_sandbox,
+            &new_searcher_context(),
+            "kind: IN [alert event other]",
+        )
+        .await,
+        crate::tag_advisor::FieldCounts {
+            queries: 0,
+            evaluated_splits: 4,
+            prunable_splits: 1,
+            untaggable_splits: 1,
+            unevaluated_splits: 0,
+        }
+    );
+    // The field is required next to a clause on another field.
+    assert_eq!(
+        leaf_tag_advisor_counts(
+            &test_sandbox,
+            &new_searcher_context(),
+            "kind:incident AND body:doc",
+        )
+        .await,
+        crate::tag_advisor::FieldCounts {
+            queries: 0,
+            evaluated_splits: 4,
+            prunable_splits: 2,
+            untaggable_splits: 1,
+            unevaluated_splits: 0,
+        }
+    );
+    test_sandbox.assert_quit().await;
+    Ok(())
 }
 
 #[tokio::test]

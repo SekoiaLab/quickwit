@@ -156,6 +156,11 @@ pub struct SearchMetrics {
     pub leaf_search_single_split_tasks_ongoing: IntGauge,
     pub leaf_search_single_split_warmup_num_bytes: Histogram,
     pub searcher_local_kv_store_size_bytes: IntGauge,
+    pub tag_advisor_queries_total: IntCounterVec<1>,
+    pub tag_advisor_evaluated_splits_total: IntCounterVec<1>,
+    pub tag_advisor_prunable_splits_total: IntCounterVec<1>,
+    pub tag_advisor_untaggable_splits_total: IntCounterVec<1>,
+    pub tag_advisor_unevaluated_splits_total: IntCounterVec<1>,
 }
 
 /// From 0.064s to 1048s
@@ -300,6 +305,47 @@ impl Default for SearchMetrics {
                  contexts.",
                 "search",
                 &[],
+            ),
+            tag_advisor_queries_total: new_counter_vec(
+                "tag_advisor_queries_total",
+                "Number of root search requests that could use a field for tag pruning if it were \
+                 a tag field, counted once per targeted index.",
+                "search",
+                &[],
+                ["field"],
+            ),
+            tag_advisor_evaluated_splits_total: new_counter_vec(
+                "tag_advisor_evaluated_splits_total",
+                "Number of searched splits on which the tag advisor evaluated whether a tag on \
+                 the field would have pruned the split.",
+                "search",
+                &[],
+                ["field"],
+            ),
+            tag_advisor_prunable_splits_total: new_counter_vec(
+                "tag_advisor_prunable_splits_total",
+                "Number of searched splits that tag pruning would have skipped if the field were \
+                 a tag field.",
+                "search",
+                &[],
+                ["field"],
+            ),
+            tag_advisor_untaggable_splits_total: new_counter_vec(
+                "tag_advisor_untaggable_splits_total",
+                "Number of searched splits with too many distinct values on the field to record \
+                 tags for it.",
+                "search",
+                &[],
+                ["field"],
+            ),
+            tag_advisor_unevaluated_splits_total: new_counter_vec(
+                "tag_advisor_unevaluated_splits_total",
+                "Number of splits of the leaf requests evaluated by the tag advisor that it could \
+                 not evaluate: leaf cache hits, splits answered from metadata or skipped before \
+                 warmup, and splits whose terms were not warmed up.",
+                "search",
+                &[],
+                ["field"],
             ),
         }
     }
