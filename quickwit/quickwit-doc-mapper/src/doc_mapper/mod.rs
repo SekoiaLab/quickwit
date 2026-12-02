@@ -116,6 +116,13 @@ impl ExactSetAutomaton {
             terms: sorted_bytes,
         })
     }
+
+    /// Returns true if the set contains a term with these serialized value bytes.
+    pub fn contains(&self, serialized_value_bytes: &[u8]) -> bool {
+        self.terms
+            .binary_search_by(|term| term.as_slice().cmp(serialized_value_bytes))
+            .is_ok()
+    }
 }
 
 impl TantivyFstAutomaton for ExactSetAutomaton {
@@ -208,6 +215,25 @@ impl WarmupInfo {
             let sub_map = self.automatons_grouped_by_field.entry(field).or_default();
             sub_map.extend(automatons);
         }
+    }
+
+    /// Returns true if warming up fetches the term dictionary block of this exact term, either as
+    /// a single term or as part of a term set.
+    pub fn warms_up_term(&self, term: &Term) -> bool {
+        let field = term.field();
+        if let Some(terms) = self.terms_grouped_by_field.get(&field)
+            && terms.contains_key(term)
+        {
+            return true;
+        }
+        let Some(automatons) = self.automatons_grouped_by_field.get(&field) else {
+            return false;
+        };
+        let serialized_value_bytes = term.serialized_value_bytes();
+        automatons.iter().any(|automaton| match automaton {
+            Automaton::TermSet(term_set) => term_set.contains(serialized_value_bytes),
+            Automaton::Regex(..) => false,
+        })
     }
 
     /// Simplify a WarmupInfo, removing some redundant tasks
