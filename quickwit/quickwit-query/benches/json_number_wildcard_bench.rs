@@ -50,7 +50,7 @@ struct NumberField {
     sample: fn(&mut XorShift) -> serde_json::Value,
 }
 
-const NUMBER_FIELDS: [NumberField; 5] = [
+const NUMBER_FIELDS: [NumberField; 4] = [
     // 100 to 599, like HTTP status codes.
     NumberField {
         path: "i64_3_digits_500_distinct",
@@ -71,16 +71,10 @@ const NUMBER_FIELDS: [NumberField; 5] = [
         path: "u64_19_to_20_digits_1m_distinct",
         sample: |rng| (i64::MAX as u64 + 1 + rng.next() % (u64::MAX / 2)).into(),
     },
-    // 0.0005 to 9999.9995 with 4 decimals, like latencies: non-integral floats are the only ones
-    // indexed as `f64`.
-    NumberField {
-        path: "f64_non_integral_950k_distinct",
-        sample: |rng| ((rng.next() % 10_000_000) as f64 / 1000.0 + 0.0005).into(),
-    },
 ];
 
 /// The wildcards run on each path.
-const CASES: [(&str, &[&str]); 5] = [
+const CASES: [(&str, &[&str]); 4] = [
     // Few terms: the matching is negligible.
     ("i64_3_digits_500_distinct", &["2??"]),
     ("i64_1_to_5_digits_65k_distinct", &["*04"]),
@@ -90,7 +84,6 @@ const CASES: [(&str, &[&str]); 5] = [
         &["2??", "1*", "1*5", "*04"],
     ),
     ("u64_19_to_20_digits_1m_distinct", &["1*5", "*04"]),
-    ("f64_non_integral_950k_distinct", &["*.5*"]),
 ];
 
 /// Deterministic xorshift, to avoid depending on `rand`.
