@@ -55,8 +55,7 @@ const MAX_GET_OBJECT_CONNECTIONS_ENV_KEY: &str = "QW_S3_MAX_GET_OBJECT_CONNECTIO
 const MAX_DOWNLOAD_BYTES_PER_SEC_ENV_KEY: &str = "QW_S3_MAX_DOWNLOAD_BYTES_PER_SEC";
 
 /// Number of bytes that can accumulate while downloads use less than the configured rate, as a
-/// duration at that rate. It must exceed [`REFILL_PERIOD`] by a wide margin: refills arriving late
-/// would otherwise be capped. The burst is also at least [`FIRST_WINDOW_NUM_BYTES`], so that a
+/// duration at that rate. The burst is also at least [`FIRST_WINDOW_NUM_BYTES`], so that a
 /// request does not wait for its own first window when bandwidth is available, and a refunded
 /// first window always fits.
 ///
@@ -67,6 +66,10 @@ const BURST_DURATION: Duration = Duration::from_millis(50);
 
 /// How often the waiting acquisitions get the bytes refilled since the last refill.
 const REFILL_PERIOD: Duration = Duration::from_millis(1);
+
+/// A refill adds at most this many bursts worth of bytes: a refill delayed by more than that, for
+/// instance by a stalled runtime, loses the rest instead of releasing it all at once.
+const MAX_REFILL_NUM_BURSTS: u64 = 4;
 
 /// Number of bytes of a response that can arrive before its body is read: the receive window of
 /// the connection, plus the read-ahead buffer of the HTTP client (about 400KB).
@@ -238,6 +241,8 @@ struct DownloadLimiter {
     bytes_per_sec: u64,
     /// See [`BURST_DURATION`].
     burst_num_bytes: u64,
+    /// See [`MAX_REFILL_NUM_BURSTS`].
+    max_refill_num_bytes: u64,
     /// The bytes available, and the FIFO queue of the acquisitions waiting for more.
     permits: Semaphore,
     /// Time from which bytes are earned at the configured rate.
@@ -254,10 +259,15 @@ impl DownloadLimiter {
     fn new(bytes_per_sec: u64) -> Self {
         let burst_num_bytes = (bytes_per_sec as u128 * BURST_DURATION.as_nanos() / 1_000_000_000)
             .max(FIRST_WINDOW_NUM_BYTES as u128)
-            .min(Semaphore::MAX_PERMITS as u128) as u64;
+            // Never applies at realistic limits. To disable the limit users
+            // should unset QW_S3_MAX_DOWNLOAD_BYTES_PER_SEC rather than set
+            // artificially high limits.
+            .min(Semaphore::MAX_PERMITS as u128 / (MAX_REFILL_NUM_BURSTS as u128 + 1))
+            as u64;
         DownloadLimiter {
             bytes_per_sec,
             burst_num_bytes,
+            max_refill_num_bytes: burst_num_bytes * MAX_REFILL_NUM_BURSTS,
             permits: Semaphore::new(burst_num_bytes as usize),
             clock_start: Instant::now(),
             num_refilled_bytes: AtomicU64::new(0),
@@ -283,17 +293,19 @@ impl DownloadLimiter {
         }
     }
 
-    /// Adds `num_bytes` to the bucket, up to the burst. The semaphore hands them to the
-    /// acquisitions at the front of its queue, if any.
-    ///
-    /// The cap does not shortchange the waiting acquisitions: while some are waiting, the
-    /// semaphore has handed every permit to them, so none is available and the whole burst can be
-    /// added at once, ten times what a refill period earns.
+    /// Adds up to [`MAX_REFILL_NUM_BURSTS`] bursts of bytes: waiting acquisitions are served
+    /// first, and what is left beyond the burst is discarded.
     fn add(&self, num_bytes: u64) {
+        let num_added = num_bytes.min(self.max_refill_num_bytes);
+        if num_added == 0 {
+            return;
+        }
+        // These permits are distributed to waiting acquisitions right away.
+        self.permits.add_permits(num_added as usize);
         let num_available = self.permits.available_permits() as u64;
-        let num_added = num_bytes.min(self.burst_num_bytes.saturating_sub(num_available));
-        if num_added > 0 {
-            self.permits.add_permits(num_added as usize);
+        if num_available > self.burst_num_bytes {
+            self.permits
+                .forget_permits((num_available - self.burst_num_bytes) as usize);
         }
     }
 
@@ -695,6 +707,24 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
         limiter.acquire(BURST).await;
         assert_around(start.elapsed(), duration_of(BURST, 1_000_000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_download_limiter_late_refill_reaches_waiters() {
+        // The bucket refills 4MiB, its burst, every 4.2s at 1MB/s.
+        let limiter = leak(DownloadLimiter::new(1_000_000));
+        limiter.acquire(BURST).await;
+        let start = Instant::now();
+        let waiter = tokio::spawn(async move { limiter.acquire(10_000_000).await });
+        // Lets the acquisition start waiting and its leader sleep until its next refill.
+        tokio::task::yield_now().await;
+        // The leader runs 8s late: its refill brings 8MB, more than the burst, which all go to the
+        // waiting acquisition rather than being capped at the burst.
+        tokio::time::advance(Duration::from_secs(8)).await;
+        waiter.await.unwrap();
+        assert_around(start.elapsed(), Duration::from_secs(10));
+        // Nothing is left over beyond what the waiter took.
+        assert_eq!(limiter.permits.available_permits(), 0);
     }
 
     #[tokio::test(start_paused = true)]
