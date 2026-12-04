@@ -137,28 +137,16 @@ fn extract_unsimplified_tags_filter_ast(query_ast: QueryAst) -> UnsimplifiedTagF
                 value: full_text_query.text,
             }
         }
-        QueryAst::PhrasePrefix(phrase_prefix_query) => {
-            // TODO same as FullText above.
-            UnsimplifiedTagFilterAst::Tag {
-                is_present: true,
-                field: phrase_prefix_query.field,
-                value: phrase_prefix_query.phrase,
-            }
-        }
-        QueryAst::Wildcard(wildcard_query) => {
-            // TODO same as FullText above.
-            UnsimplifiedTagFilterAst::Tag {
-                is_present: true,
-                field: wildcard_query.field,
-                value: wildcard_query.value,
-            }
+        // Tags are matched exactly, and a pattern can match tag values we cannot enumerate
+        // here, so these queries must not prune any split.
+        QueryAst::PhrasePrefix(_) | QueryAst::Wildcard(_) | QueryAst::Regex(_) => {
+            UnsimplifiedTagFilterAst::Uninformative
         }
         QueryAst::Boost { underlying, .. } => extract_unsimplified_tags_filter_ast(*underlying),
         QueryAst::UserInput(_user_text_query) => {
             panic!("Extract unsimplified should only be called on AST without UserInputQuery.");
         }
         QueryAst::FieldPresence(_) => UnsimplifiedTagFilterAst::Uninformative,
-        QueryAst::Regex(_) => UnsimplifiedTagFilterAst::Uninformative,
         QueryAst::Cache(cache_node) => extract_unsimplified_tags_filter_ast(*cache_node.inner),
     }
 }
@@ -628,6 +616,28 @@ mod test {
         // user is not a tag field: the Must clause becomes uninformative
         assert_eq!(
             extract_tags_from_query_helper("(+user:bart lang:fr)", Some(&["lang"])),
+            None
+        );
+    }
+
+    #[test]
+    fn test_extract_tags_from_query_wildcard_and_phrase_prefix() {
+        for query in ["kind:ev*", "kind:e?ent", "kind:\"ev\"*"] {
+            assert_eq!(extract_tags_from_query_helper(query, None), None, "{query}");
+            assert_eq!(
+                extract_tags_from_query_helper(query, Some(&["kind"])),
+                None,
+                "{query}"
+            );
+        }
+        assert_eq!(
+            &extract_tags_from_query_helper("kind:ev* AND lang:fr", Some(&["kind", "lang"]))
+                .unwrap()
+                .to_string(),
+            "(¬lang! ∨ lang:fr)"
+        );
+        assert_eq!(
+            extract_tags_from_query_helper("kind:ev* OR lang:fr", Some(&["kind", "lang"])),
             None
         );
     }
