@@ -40,6 +40,7 @@ use crate::doc_mapper::mapping_tree::{
 use crate::doc_mapper::{FieldMappingType, JsonObject, Partition};
 use crate::query_builder::build_query;
 use crate::routing_expression::RoutingExpr;
+use crate::tag_pruning::{TagFieldCandidate, tag_field_candidates};
 use crate::{
     Cardinality, DOCUMENT_SIZE_FIELD_NAME, DYNAMIC_FIELD_NAME, DocMapping, DocParsingError,
     FIELD_PRESENCE_FIELD_NAME, Mode, ModeType, NamedField, QueryParserError, SOURCE_FIELD_NAME,
@@ -743,6 +744,34 @@ impl DocMapper {
         self.tag_field_names.clone()
     }
 
+    /// Returns true if the field is not a tag field yet but could be declared as one: an indexed
+    /// top-level field, either a string with the `raw` tokenizer or a u64/i64.
+    pub fn is_tag_eligible(&self, field_name: &str) -> bool {
+        if self.tag_field_names.contains(field_name) {
+            return false;
+        }
+        if validate_tag(field_name, &self.schema).is_err() {
+            return false;
+        }
+        self.schema
+            .get_field(field_name)
+            .is_ok_and(|field| self.schema.get_field_entry(field).is_indexed())
+    }
+
+    /// Returns the fields of the query that would let tag pruning skip splits if they were
+    /// declared as tag fields. See [`crate::tag_pruning::tag_field_candidates`].
+    pub fn tag_field_candidates(
+        &self,
+        query_ast: &QueryAst,
+        max_values: usize,
+    ) -> Vec<TagFieldCandidate> {
+        tag_field_candidates(
+            query_ast,
+            |field_name| self.is_tag_eligible(field_name),
+            max_values,
+        )
+    }
+
     /// Returns the maximum number of partitions.
     pub fn max_num_partitions(&self) -> NonZeroU32 {
         self.max_num_partitions
@@ -1072,6 +1101,42 @@ mod tests {
             .to_string(),
             "timestamp field `my\\.timestamp\\.` should not end with a `.`",
         )
+    }
+
+    #[test]
+    fn test_is_tag_eligible() {
+        let doc_mapper = serde_json::from_str::<DocMapper>(
+            r#"{
+                "field_mappings": [
+                    {"name": "kind", "type": "text", "tokenizer": "raw"},
+                    {"name": "host", "type": "text", "tokenizer": "raw"},
+                    {"name": "title", "type": "text"},
+                    {"name": "count", "type": "u64"},
+                    {"name": "delta", "type": "i64"},
+                    {"name": "fast_only", "type": "u64", "indexed": false, "fast": true},
+                    {"name": "ratio", "type": "f64"},
+                    {"name": "attrs", "type": "json", "tokenizer": "raw"}
+                ],
+                "tag_fields": ["host"]
+            }"#,
+        )
+        .unwrap();
+        assert!(doc_mapper.is_tag_eligible("kind"));
+        assert!(doc_mapper.is_tag_eligible("count"));
+        assert!(doc_mapper.is_tag_eligible("delta"));
+        // Already a tag field.
+        assert!(!doc_mapper.is_tag_eligible("host"));
+        // Tokenized text.
+        assert!(!doc_mapper.is_tag_eligible("title"));
+        // Not indexed.
+        assert!(!doc_mapper.is_tag_eligible("fast_only"));
+        // Unsupported type.
+        assert!(!doc_mapper.is_tag_eligible("ratio"));
+        // JSON field and JSON sub-path.
+        assert!(!doc_mapper.is_tag_eligible("attrs"));
+        assert!(!doc_mapper.is_tag_eligible("attrs.kind"));
+        // Unknown field.
+        assert!(!doc_mapper.is_tag_eligible("unknown"));
     }
 
     #[test]
