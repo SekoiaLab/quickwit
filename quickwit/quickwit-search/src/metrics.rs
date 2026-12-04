@@ -147,6 +147,8 @@ pub struct SearchMetrics {
     pub leaf_search_request_duration_seconds: HistogramVec<1>,
     pub leaf_search_targeted_splits: HistogramVec<1>,
     pub leaf_list_terms_splits_total: IntCounter,
+    pub fetch_docs_docs_total: IntCounter,
+    pub fetch_docs_blocks_total: IntCounter,
     pub split_search_outcome_total: SplitSearchOutcomeCounters,
     pub leaf_search_split_duration_secs: Histogram,
     pub leaf_search_permit_wait_duration_secs: Histogram,
@@ -247,6 +249,19 @@ impl Default for SearchMetrics {
             leaf_list_terms_splits_total: new_counter(
                 "leaf_list_terms_splits_total",
                 "Number of list terms splits total",
+                "search",
+                &[],
+            ),
+            fetch_docs_docs_total: new_counter(
+                "fetch_docs_docs_total",
+                "Number of documents fetched by fetch docs requests.",
+                "search",
+                &[],
+            ),
+            fetch_docs_blocks_total: new_counter(
+                "fetch_docs_blocks_total",
+                "Number of doc store blocks read by fetch docs requests. Each block is read and \
+                 decompressed once per request and split.",
                 "search",
                 &[],
             ),
