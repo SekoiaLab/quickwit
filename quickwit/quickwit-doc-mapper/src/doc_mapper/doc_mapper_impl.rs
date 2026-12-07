@@ -40,7 +40,6 @@ use crate::doc_mapper::mapping_tree::{
 use crate::doc_mapper::{FieldMappingType, JsonObject, Partition};
 use crate::query_builder::build_query;
 use crate::routing_expression::RoutingExpr;
-use crate::tag_pruning::{TagFieldCandidate, tag_field_candidates};
 use crate::{
     Cardinality, DOCUMENT_SIZE_FIELD_NAME, DYNAMIC_FIELD_NAME, DocMapping, DocParsingError,
     FIELD_PRESENCE_FIELD_NAME, Mode, ModeType, NamedField, QueryParserError, SOURCE_FIELD_NAME,
@@ -756,20 +755,6 @@ impl DocMapper {
         self.schema
             .get_field(field_name)
             .is_ok_and(|field| self.schema.get_field_entry(field).is_indexed())
-    }
-
-    /// Returns the fields of the query that would let tag pruning skip splits if they were
-    /// declared as tag fields. See [`crate::tag_pruning::tag_field_candidates`].
-    pub fn tag_field_candidates(
-        &self,
-        query_ast: &QueryAst,
-        max_values: usize,
-    ) -> Vec<TagFieldCandidate> {
-        tag_field_candidates(
-            query_ast,
-            |field_name| self.is_tag_eligible(field_name),
-            max_values,
-        )
     }
 
     /// Returns the maximum number of partitions.
