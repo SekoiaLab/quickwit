@@ -29,16 +29,32 @@
 //!
 //! The advisor is off by default. Set `QW_TAG_FIELD_ADVISOR_ENABLED=true` to turn it on, and
 //! `QW_TAG_FIELD_ADVISOR_SAMPLE_RATE` to evaluate splits for only a fraction of the leaf requests.
+//!
+//! JSON paths cannot be tag fields: a path must first be declared as a top-level field. To measure
+//! what that would bring, the advisor evaluates a list of JSON paths as if they were `raw` text
+//! fields holding the values of the path. Only listed paths are evaluated, so that the number of
+//! series stays bounded. The list defaults to [`DEFAULT_JSON_PATHS`]. Set
+//! `QW_TAG_FIELD_ADVISOR_JSON_PATHS` to replace it with other paths separated by commas (for
+//! example `QW_TAG_FIELD_ADVISOR_JSON_PATHS=service.name,event.kind`), or to an empty value to
+//! evaluate no JSON path.
 
-use std::collections::BTreeSet;
-use std::sync::LazyLock;
+use std::collections::{BTreeSet, HashSet};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
-use quickwit_doc_mapper::tag_pruning::{TagFieldCandidate, append_to_tag_set};
+use quickwit_doc_mapper::tag_pruning::{
+    TagFieldCandidate, TagFieldFilter, append_to_tag_set,
+    tag_field_candidates as candidates_with_eligibility,
+};
 use quickwit_doc_mapper::{DocMapper, WarmupInfo};
+use quickwit_query::find_field_or_hit_dynamic;
 use quickwit_query::query_ast::QueryAst;
-use tantivy::Searcher;
-use tantivy::schema::{Field, FieldType, Term};
+use quickwit_query::tokenizers::RAW_TOKENIZER_NAME;
+use tantivy::json_utils::convert_to_fast_value_and_append_to_json_term;
+use tantivy::schema::{Field, FieldType, JsonObjectOptions, Schema, Term};
+use tantivy::termdict::TermDictionary;
+use tantivy::{HasLen, InvertedIndexReader, Searcher};
 use tracing::warn;
 
 use crate::SEARCH_METRICS;
@@ -65,6 +81,51 @@ static TAG_ADVISOR_SAMPLE_RATE: LazyLock<f64> = LazyLock::new(|| {
     sanitize_sample_rate(sample_rate)
 });
 
+/// JSON paths evaluated when `QW_TAG_FIELD_ADVISOR_JSON_PATHS` is not set: paths that queries
+/// often filter on, ordered by the number of splits those queries target.
+const DEFAULT_JSON_PATHS: &[&str] = &[
+    "action.id",
+    "action.name",
+    "action.type",
+    "alert_short_ids",
+    "destination.port",
+    "event.action",
+    "event.category",
+    "event.code",
+    "event.kind",
+    "event.outcome",
+    "event.provider",
+    "event.type",
+    "network.protocol",
+    "network.transport",
+    "process.name",
+    "related.hash",
+    "sekoiaio.case.short_id",
+    "sekoiaio.intake.dialect",
+    "sekoiaio.intake.parsing_status",
+    "user.name",
+    "user.target.name",
+];
+
+static TAG_ADVISOR_JSON_PATHS: LazyLock<HashSet<String>> = LazyLock::new(|| {
+    let json_paths: String = quickwit_common::get_from_env(
+        "QW_TAG_FIELD_ADVISOR_JSON_PATHS",
+        DEFAULT_JSON_PATHS.join(","),
+        false,
+    );
+    parse_json_paths(&json_paths)
+});
+
+/// Parses a comma-separated list of JSON paths.
+fn parse_json_paths(json_paths: &str) -> HashSet<String> {
+    json_paths
+        .split(',')
+        .map(str::trim)
+        .filter(|json_path| !json_path.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Clamps the sample rate to `[0, 1]`. A rate that is not a number disables the leaf evaluation.
 fn sanitize_sample_rate(sample_rate: f64) -> f64 {
     if sample_rate.is_nan() {
@@ -85,11 +146,54 @@ pub(crate) fn is_enabled() -> bool {
 /// Returns the names of the fields of the query that would let tag pruning skip splits if they
 /// were tag fields of the doc mapper.
 pub(crate) fn candidate_field_names(doc_mapper: &DocMapper, query_ast: &QueryAst) -> Vec<String> {
-    doc_mapper
-        .tag_field_candidates(query_ast, MAX_ADVISOR_VALUES_PER_FIELD)
+    tag_field_candidates(doc_mapper, query_ast, &TAG_ADVISOR_JSON_PATHS)
         .into_iter()
         .map(|candidate| candidate.field_name)
         .collect()
+}
+
+/// Returns the fields of the query that would let tag pruning skip splits if they were tag fields:
+/// the fields that could be declared as tag fields, and the listed JSON paths that could be
+/// declared as `raw` text fields.
+fn tag_field_candidates(
+    doc_mapper: &DocMapper,
+    query_ast: &QueryAst,
+    json_paths: &HashSet<String>,
+) -> Vec<TagFieldCandidate> {
+    let schema = doc_mapper.schema();
+    let is_eligible = |field_name: &str| {
+        doc_mapper.is_tag_eligible(field_name)
+            || (json_paths.contains(field_name) && raw_json_path(&schema, field_name).is_some())
+    };
+    candidates_with_eligibility(query_ast, is_eligible, MAX_ADVISOR_VALUES_PER_FIELD)
+}
+
+/// A JSON path of a JSON field indexed with the `raw` tokenizer.
+struct RawJsonPath<'a> {
+    field: Field,
+    json_options: &'a JsonObjectOptions,
+    json_path: &'a str,
+}
+
+/// Resolves a field name to a path of a JSON field indexed with the `raw` tokenizer, like the
+/// query does. Returns `None` for top-level fields and for other JSON fields.
+fn raw_json_path<'a>(schema: &'a Schema, field_name: &'a str) -> Option<RawJsonPath<'a>> {
+    let (field, field_entry, json_path) = find_field_or_hit_dynamic(field_name, schema)?;
+    if json_path.is_empty() {
+        return None;
+    }
+    let FieldType::JsonObject(json_options) = field_entry.field_type() else {
+        return None;
+    };
+    let tokenizer = json_options.get_text_indexing_options()?.tokenizer();
+    if tokenizer != RAW_TOKENIZER_NAME {
+        return None;
+    }
+    Some(RawJsonPath {
+        field,
+        json_options,
+        json_path,
+    })
 }
 
 /// Counts a root search request on an index for each field that could prune its splits.
@@ -212,18 +316,19 @@ impl LeafTagAdvisor {
             return None;
         }
         let query_ast: QueryAst = serde_json::from_str(query_ast_json).ok()?;
-        Self::new(doc_mapper, &query_ast, num_splits)
+        Self::new(doc_mapper, &query_ast, &TAG_ADVISOR_JSON_PATHS, num_splits)
     }
 
     /// Returns an advisor evaluating the candidate fields of the query on the `num_splits` splits
-    /// of a leaf request, or `None` if the query has no candidate field.
+    /// of a leaf request, or `None` if the query has no candidate field. `json_paths` lists the
+    /// JSON paths to evaluate.
     pub(crate) fn new(
         doc_mapper: &DocMapper,
         query_ast: &QueryAst,
+        json_paths: &HashSet<String>,
         num_splits: usize,
     ) -> Option<Self> {
-        let fields: Vec<CandidateField> = doc_mapper
-            .tag_field_candidates(query_ast, MAX_ADVISOR_VALUES_PER_FIELD)
+        let fields: Vec<CandidateField> = tag_field_candidates(doc_mapper, query_ast, json_paths)
             .into_iter()
             .map(|candidate| CandidateField {
                 candidate,
@@ -283,7 +388,9 @@ fn evaluate_field(
     candidate: &TagFieldCandidate,
 ) -> Option<SplitOutcome> {
     let schema = searcher.schema();
-    let field = schema.get_field(&candidate.field_name).ok()?;
+    let Ok(field) = schema.get_field(&candidate.field_name) else {
+        return evaluate_json_path(searcher, warmup_info, candidate);
+    };
     let field_entry = schema.get_field_entry(field);
     if !field_entry.is_indexed() {
         return None;
@@ -322,14 +429,210 @@ fn evaluate_field(
             present_values.push(value.clone());
         }
     }
+    Some(prune_outcome(candidate, filter, &present_values))
+}
+
+/// Returns whether tag pruning would skip a split whose tags for the field are `present_values`
+/// among the queried values.
+fn prune_outcome(
+    candidate: &TagFieldCandidate,
+    filter: &TagFieldFilter,
+    present_values: &[String],
+) -> SplitOutcome {
     // The tags the packager would have recorded for the field, restricted to the queried values.
     let mut tag_set = BTreeSet::new();
-    append_to_tag_set(&candidate.field_name, &present_values, &mut tag_set);
+    append_to_tag_set(&candidate.field_name, present_values, &mut tag_set);
     if filter.tag_filter_ast.evaluate(&tag_set) {
-        Some(SplitOutcome::NotPrunable)
+        SplitOutcome::NotPrunable
     } else {
-        Some(SplitOutcome::Prunable)
+        SplitOutcome::Prunable
     }
+}
+
+/// Same as [`evaluate_field`] for a JSON path, as if the path was declared as a `raw` text field.
+///
+/// The term dictionary of the JSON field holds the terms of all its paths, so the values of the
+/// path are counted as the terms between the first and the last term of the path. A value is
+/// present if one of the terms the query looks up for it is: the query looks up both the string and
+/// the number or boolean the value can be parsed as.
+fn evaluate_json_path(
+    searcher: &Searcher,
+    warmup_info: &WarmupInfo,
+    candidate: &TagFieldCandidate,
+) -> Option<SplitOutcome> {
+    let schema = searcher.schema();
+    let raw_json_path = raw_json_path(schema, &candidate.field_name)?;
+    let path_term = Term::from_field_json_path(
+        raw_json_path.field,
+        raw_json_path.json_path,
+        raw_json_path.json_options.is_expand_dots_enabled(),
+    );
+    let inverted_indexes = searcher
+        .segment_readers()
+        .iter()
+        .map(|segment_reader| segment_reader.inverted_index(raw_json_path.field))
+        .collect::<tantivy::Result<Vec<_>>>()
+        .ok()?;
+    // The terms the query looks up for each value, restricted to the ones the warmup fetched.
+    let mut terms_per_value: Vec<(&String, Vec<Term>)> = Vec::new();
+    let mut are_values_warmed_up = true;
+    if let Some(filter) = &candidate.filter {
+        for value in &filter.values {
+            let terms: Vec<Term> = json_value_terms(&path_term, value)
+                .into_iter()
+                .filter(|term| warmup_info.warms_up_term(term))
+                .collect();
+            are_values_warmed_up &= !terms.is_empty();
+            terms_per_value.push((value, terms));
+        }
+    }
+    let mut warmed_up_keys: Vec<&[u8]> = terms_per_value
+        .iter()
+        .flat_map(|(_, terms)| terms.iter().map(Term::serialized_value_bytes))
+        .collect();
+    if let Some(terms) = warmup_info.terms_grouped_by_field.get(&raw_json_path.field) {
+        warmed_up_keys.extend(terms.keys().map(Term::serialized_value_bytes));
+    }
+    let limit = MAX_VALUES_PER_TAG_FIELD as u64;
+    let mut num_values = 0;
+    for inverted_index in &inverted_indexes {
+        num_values += count_json_path_terms(
+            inverted_index.terms(),
+            path_term.serialized_value_bytes(),
+            &warmed_up_keys,
+            limit,
+        )?;
+    }
+    if num_values > limit {
+        return Some(SplitOutcome::Untaggable);
+    }
+    let Some(filter) = &candidate.filter else {
+        return Some(SplitOutcome::NotPrunable);
+    };
+    if !are_values_warmed_up {
+        return None;
+    }
+    let mut present_values = Vec::new();
+    for (value, terms) in terms_per_value {
+        if is_any_term_present(&inverted_indexes, &terms)? {
+            present_values.push(value.clone());
+        }
+    }
+    Some(prune_outcome(candidate, filter, &present_values))
+}
+
+/// Returns the terms a query looks up for a value of a JSON path: the string, and the number,
+/// boolean or date the value can be parsed as.
+fn json_value_terms(path_term: &Term, value: &str) -> Vec<Term> {
+    let mut str_term = path_term.clone();
+    str_term.append_type_and_str(value);
+    let mut terms = vec![str_term];
+    if let Some(fast_value_term) =
+        convert_to_fast_value_and_append_to_json_term(path_term, value, true)
+    {
+        terms.push(fast_value_term);
+    }
+    terms
+}
+
+/// Returns true if one of the terms is in one of the inverted indexes.
+fn is_any_term_present(
+    inverted_indexes: &[Arc<InvertedIndexReader>],
+    terms: &[Term],
+) -> Option<bool> {
+    for inverted_index in inverted_indexes {
+        for term in terms {
+            if inverted_index.get_term_info(term).ok()?.is_some() {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Length of the empty block ending the blocks of a term dictionary.
+const SSTABLE_END_MARKER_LEN: usize = 4;
+
+/// Counts the terms of a term dictionary that start with `path_prefix`, the serialized JSON path
+/// followed by its end marker, up to `limit + 1`. Returns `None` if it cannot tell whether there
+/// are more than `limit` terms without reading data the warmup did not fetch.
+///
+/// Reading a term dictionary block that the warmup did not fetch fails, so the terms are only
+/// counted when all the terms of the path are in a block fetched for one of `warmed_up_keys`.
+/// Otherwise, the block index, which is in memory, can still show that the path has more than
+/// `limit` terms.
+fn count_json_path_terms(
+    term_dictionary: &TermDictionary,
+    path_prefix: &[u8],
+    warmed_up_keys: &[&[u8]],
+    limit: u64,
+) -> Option<u64> {
+    // The end marker of a JSON path is the byte 0: the terms of the path sort before the prefix
+    // ending with the byte 1.
+    let mut path_end = path_prefix.to_vec();
+    *path_end.last_mut()? += 1;
+    let path_range = (
+        Bound::Included(path_prefix),
+        Bound::Excluded(path_end.as_slice()),
+    );
+    // The blocks from the one holding the first term of the path to the one holding the first
+    // term after it.
+    let path_blocks = term_dictionary.file_slice_for_range(path_range, None);
+    if path_blocks.is_empty() {
+        return Some(0);
+    }
+    // When no term sorts after the path, the slice of its blocks also holds the end marker of the
+    // dictionary.
+    let is_last_path = term_dictionary
+        .file_slice_for_range(
+            (Bound::Included(path_end.as_slice()), Bound::Unbounded),
+            None,
+        )
+        .is_empty();
+    let path_blocks_len = if is_last_path {
+        path_blocks.len().saturating_sub(SSTABLE_END_MARKER_LEN)
+    } else {
+        path_blocks.len()
+    };
+    // With a limit, the slice stops at the block holding the term `limit` terms after the start
+    // of the second block, without the end marker. If that block comes before the last block of
+    // the path, the path has more than `limit` terms.
+    let limited_path_blocks = term_dictionary.file_slice_for_range(path_range, Some(limit));
+    if limited_path_blocks.len() < path_blocks_len {
+        return Some(limit + 1);
+    }
+    // A warmed up key of the path lies in one of the blocks of the path: if its block is as long
+    // as the blocks of the path, it is the only one.
+    let is_single_warmed_up_block = warmed_up_keys.iter().any(|key| {
+        key.starts_with(path_prefix)
+            && term_dictionary
+                .file_slice_for_range((Bound::Included(*key), Bound::Included(*key)), None)
+                .len()
+                == path_blocks_len
+    });
+    if !is_single_warmed_up_block {
+        return None;
+    }
+    // Bound the stream by a term of the block, so that it reads the block only.
+    let path_terms = term_dictionary.range().ge(path_prefix);
+    let path_terms = if is_last_path {
+        let mut last_term = Vec::new();
+        if !term_dictionary
+            .ord_to_term(term_dictionary.num_terms() as u64 - 1, &mut last_term)
+            .ok()?
+        {
+            return None;
+        }
+        path_terms.le(last_term)
+    } else {
+        path_terms.lt(&path_end)
+    };
+    let mut term_stream = path_terms.into_stream().ok()?;
+    let mut num_terms = 0;
+    while num_terms <= limit && term_stream.advance() {
+        num_terms += 1;
+    }
+    Some(num_terms)
 }
 
 /// Converts a tag value into the term it designates.
@@ -367,11 +670,19 @@ mod tests {
                     {"name": "host", "type": "text", "tokenizer": "raw"},
                     {"name": "count", "type": "u64"},
                     {"name": "category", "type": "text", "tokenizer": "raw"},
-                    {"name": "title", "type": "text"}
-                ]
+                    {"name": "title", "type": "text"},
+                    {"name": "attrs", "type": "json", "tokenizer": "default"}
+                ],
+                "mode": "dynamic",
+                "dynamic_mapping": {"tokenizer": "raw", "expand_dots": true}
             }"#,
         )
         .unwrap()
+    }
+
+    /// The JSON paths the tests evaluate.
+    fn test_json_paths() -> HashSet<String> {
+        parse_json_paths("service.name, code,attrs.kind")
     }
 
     fn parse_query(user_query: &str) -> QueryAst {
@@ -404,8 +715,7 @@ mod tests {
         let (_query, warmup_info) = doc_mapper
             .query(searcher.schema().clone(), query_ast.clone(), false, None)
             .unwrap();
-        doc_mapper
-            .tag_field_candidates(&query_ast, MAX_ADVISOR_VALUES_PER_FIELD)
+        tag_field_candidates(&doc_mapper, &query_ast, &test_json_paths())
             .iter()
             .map(|candidate| {
                 (
@@ -492,14 +802,211 @@ mod tests {
     fn test_evaluate_field_skips_terms_not_warmed_up() {
         let doc_mapper = test_doc_mapper();
         let searcher = build_searcher(&doc_mapper, &[r#"{"kind": "alert"}"#]);
-        let candidates = doc_mapper
-            .tag_field_candidates(&parse_query("kind:other"), MAX_ADVISOR_VALUES_PER_FIELD);
+        let candidates =
+            tag_field_candidates(&doc_mapper, &parse_query("kind:other"), &HashSet::new());
         assert_eq!(candidates.len(), 1);
         let empty_warmup_info = WarmupInfo::default();
         assert_eq!(
             evaluate_field(&searcher, &empty_warmup_info, &candidates[0]),
             None
         );
+    }
+
+    #[test]
+    fn test_parse_json_paths() {
+        assert_eq!(
+            parse_json_paths(" service.name,,event.kind , "),
+            HashSet::from(["service.name".to_string(), "event.kind".to_string()])
+        );
+        assert!(parse_json_paths("").is_empty());
+        // The default paths are distinct and none is lost by the parsing.
+        let default_json_paths = parse_json_paths(&DEFAULT_JSON_PATHS.join(","));
+        assert_eq!(default_json_paths.len(), DEFAULT_JSON_PATHS.len());
+    }
+
+    #[test]
+    fn test_tag_field_candidates_json_paths() {
+        let doc_mapper = test_doc_mapper();
+        let candidate_names = |user_query: &str| -> Vec<String> {
+            tag_field_candidates(&doc_mapper, &parse_query(user_query), &test_json_paths())
+                .into_iter()
+                .map(|candidate| candidate.field_name)
+                .collect()
+        };
+        assert_eq!(
+            candidate_names("kind:alert AND service.name:api AND other.path:x"),
+            ["kind", "service.name"]
+        );
+        // The paths of a JSON field with the default tokenizer cannot become `raw` fields.
+        assert!(candidate_names("attrs.kind:alert").is_empty());
+        // Without the list, JSON paths are not candidates.
+        let candidates = tag_field_candidates(
+            &doc_mapper,
+            &parse_query("service.name:api"),
+            &HashSet::new(),
+        );
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn test_evaluate_json_path() {
+        let docs = [
+            r#"{"service": {"name": "api"}, "trace_id": "a"}"#,
+            r#"{"service": {"name": "web"}, "trace_id": "b"}"#,
+        ];
+        assert_eq!(
+            evaluate(&docs, "service.name:db"),
+            [("service.name".to_string(), Some(SplitOutcome::Prunable))]
+        );
+        assert_eq!(
+            evaluate(&docs, "service.name:api"),
+            [("service.name".to_string(), Some(SplitOutcome::NotPrunable))]
+        );
+        // The path is missing from the split.
+        assert_eq!(
+            evaluate(&docs, "service.name:api AND code:3"),
+            [
+                ("code".to_string(), Some(SplitOutcome::Prunable)),
+                ("service.name".to_string(), Some(SplitOutcome::NotPrunable)),
+            ]
+        );
+        assert_eq!(
+            evaluate(&docs, "service.name: IN [db other api]"),
+            [("service.name".to_string(), Some(SplitOutcome::NotPrunable))]
+        );
+    }
+
+    #[test]
+    fn test_evaluate_json_path_numbers() {
+        // The query looks up both the string and the number.
+        for docs in [[r#"{"code": 4624}"#], [r#"{"code": "4624"}"#]] {
+            assert_eq!(
+                evaluate(&docs, "code:4624"),
+                [("code".to_string(), Some(SplitOutcome::NotPrunable))]
+            );
+            assert_eq!(
+                evaluate(&docs, "code:4625"),
+                [("code".to_string(), Some(SplitOutcome::Prunable))]
+            );
+        }
+    }
+
+    #[test]
+    fn test_evaluate_json_path_untaggable() {
+        let many_values: Vec<String> = (0..=MAX_VALUES_PER_TAG_FIELD)
+            .map(|i| format!(r#"{{"service": {{"name": "service-{i}"}}}}"#))
+            .collect();
+        let many_values: Vec<&str> = many_values.iter().map(String::as_str).collect();
+        assert_eq!(
+            evaluate(&many_values, "service.name:other"),
+            [("service.name".to_string(), Some(SplitOutcome::Untaggable))]
+        );
+        // The values of other paths do not count.
+        let other_paths: Vec<String> = (0..=MAX_VALUES_PER_TAG_FIELD)
+            .map(|i| format!(r#"{{"service": {{"name": "api", "id": "id-{i}"}}, "a": "{i}"}}"#))
+            .collect();
+        let other_paths: Vec<&str> = other_paths.iter().map(String::as_str).collect();
+        assert_eq!(
+            evaluate(&other_paths, "service.name:other"),
+            [("service.name".to_string(), Some(SplitOutcome::Prunable))]
+        );
+    }
+
+    #[test]
+    fn test_evaluate_json_path_skips_terms_not_warmed_up() {
+        let doc_mapper = test_doc_mapper();
+        let searcher = build_searcher(&doc_mapper, &[r#"{"service": {"name": "api"}}"#]);
+        let candidates = tag_field_candidates(
+            &doc_mapper,
+            &parse_query("service.name:other"),
+            &test_json_paths(),
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            evaluate_field(&searcher, &WarmupInfo::default(), &candidates[0]),
+            None
+        );
+    }
+
+    #[test]
+    fn test_count_json_path_terms() {
+        let doc_mapper = test_doc_mapper();
+        // Enough terms to fill many term dictionary blocks.
+        let docs: Vec<String> = (0..5_000)
+            .map(|i| {
+                format!(
+                    r#"{{"a": "a-{i:05}", "b": "b-{i:05}", "c": "c-{i:05}", "small": "{}", "z": "{}"}}"#,
+                    i % 3,
+                    // The last path, with fewer terms than the limit in several blocks.
+                    format!("{:03}{}", i % 500, "x".repeat(64)),
+                )
+            })
+            .collect();
+        let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let searcher = build_searcher(&doc_mapper, &docs);
+        let dynamic_field = searcher.schema().get_field("_dynamic").unwrap();
+        let inverted_index = searcher
+            .segment_reader(0)
+            .inverted_index(dynamic_field)
+            .unwrap();
+        let term_dictionary = inverted_index.terms();
+        let path_term =
+            |json_path: &str| Term::from_field_json_path(dynamic_field, json_path, true);
+        let count = |json_path: &str, warmed_up_terms: &[Term]| {
+            let warmed_up_keys: Vec<&[u8]> = warmed_up_terms
+                .iter()
+                .map(Term::serialized_value_bytes)
+                .collect();
+            count_json_path_terms(
+                term_dictionary,
+                path_term(json_path).serialized_value_bytes(),
+                &warmed_up_keys,
+                1_000,
+            )
+        };
+        let value_term = |json_path: &str, value: &str| {
+            let mut term = path_term(json_path);
+            term.append_type_and_str(value);
+            term
+        };
+        // The block index shows that the path has more terms than the limit, whatever was
+        // warmed up.
+        assert_eq!(count("b", &[]), Some(1_001));
+        assert_eq!(count("b", &[value_term("b", "b-00000")]), Some(1_001));
+        // A small path is counted if its block was warmed up.
+        assert_eq!(count("small", &[value_term("small", "1")]), Some(3));
+        // The warmup of a missing value fetches the block it would be in.
+        assert_eq!(count("small", &[value_term("small", "1a")]), Some(3));
+        assert_eq!(count("small", &[]), None);
+        assert_eq!(count("small", &[value_term("b", "b-04999")]), None);
+        // The blocks of the last path end with the end marker of the dictionary, which does not
+        // count as a block of the path.
+        let z_value = format!("{:03}{}", 0, "x".repeat(64));
+        let z_key = value_term("z", &z_value);
+        let z_block_len = term_dictionary
+            .file_slice_for_range(
+                (
+                    Bound::Included(z_key.serialized_value_bytes()),
+                    Bound::Included(z_key.serialized_value_bytes()),
+                ),
+                None,
+            )
+            .len();
+        let z_blocks_len = term_dictionary
+            .file_slice_for_range(
+                (
+                    Bound::Included(path_term("z").serialized_value_bytes()),
+                    Bound::Unbounded,
+                ),
+                None,
+            )
+            .len();
+        assert!(z_block_len + SSTABLE_END_MARKER_LEN < z_blocks_len);
+        assert_eq!(count("z", &[z_key]), None);
+        // A path after all the terms, and missing paths between two others.
+        assert_eq!(count("zzz", &[]), Some(0));
+        assert_eq!(count("ab", &[value_term("ab", "x")]), Some(0));
+        assert_eq!(count("smallest", &[value_term("smallest", "x")]), Some(0));
     }
 
     #[test]
@@ -511,7 +1018,7 @@ mod tests {
             .query(doc_mapper.schema(), query_ast.clone(), false, None)
             .unwrap();
         // Four splits in the leaf request, one of which is never evaluated.
-        let advisor = LeafTagAdvisor::new(&doc_mapper, &query_ast, 4).unwrap();
+        let advisor = LeafTagAdvisor::new(&doc_mapper, &query_ast, &HashSet::new(), 4).unwrap();
         for doc in [
             r#"{"category": "alert"}"#,
             r#"{"category": "event"}"#,
@@ -583,7 +1090,7 @@ mod tests {
     fn test_leaf_tag_advisor_without_candidates() {
         let doc_mapper = test_doc_mapper();
         let query_ast = parse_query("title:foo");
-        assert!(LeafTagAdvisor::new(&doc_mapper, &query_ast, 1).is_none());
+        assert!(LeafTagAdvisor::new(&doc_mapper, &query_ast, &HashSet::new(), 1).is_none());
     }
 
     #[test]

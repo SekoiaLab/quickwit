@@ -1151,10 +1151,10 @@ async fn test_search_util(test_sandbox: &TestSandbox, query: &str) -> Vec<u32> {
         .collect::<Vec<u32>>()
 }
 
-/// Returns the tag advisor counters of the `kind` field. No other test exports counts for it.
-fn kind_tag_advisor_counts() -> crate::tag_advisor::FieldCounts {
+/// Returns the tag advisor counters of a field.
+fn tag_advisor_counts(field: &str) -> crate::tag_advisor::FieldCounts {
     let get = |counter_vec: &quickwit_common::metrics::IntCounterVec<1>| {
-        counter_vec.with_label_values(["kind"]).get()
+        counter_vec.with_label_values([field]).get()
     };
     crate::tag_advisor::FieldCounts {
         queries: get(&SEARCH_METRICS.tag_advisor_queries_total),
@@ -1165,12 +1165,15 @@ fn kind_tag_advisor_counts() -> crate::tag_advisor::FieldCounts {
     }
 }
 
-/// Runs a leaf search on all the splits of the sandbox with a tag advisor, and returns how much
-/// it increased the counters of the `kind` field.
+/// Runs a leaf search on all the splits of the sandbox with a tag advisor evaluating
+/// `json_paths`, and returns how much it increased the counters of `field`. The metrics are
+/// global and labeled by field only: no other test exports counts for the fields of these tests.
 async fn leaf_tag_advisor_counts(
     test_sandbox: &TestSandbox,
     searcher_context: &Arc<SearcherContext>,
     query: &str,
+    field: &str,
+    json_paths: &[&str],
 ) -> crate::tag_advisor::FieldCounts {
     let splits = test_sandbox
         .metastore()
@@ -1192,10 +1195,18 @@ async fn leaf_tag_advisor_counts(
         ..Default::default()
     });
     let doc_mapper = test_sandbox.doc_mapper();
-    let tag_advisor =
-        crate::tag_advisor::LeafTagAdvisor::new(&doc_mapper, &query_ast, splits_offsets.len())
-            .unwrap();
-    let counts_before = kind_tag_advisor_counts();
+    let json_paths = json_paths
+        .iter()
+        .map(|json_path| json_path.to_string())
+        .collect();
+    let tag_advisor = crate::tag_advisor::LeafTagAdvisor::new(
+        &doc_mapper,
+        &query_ast,
+        &json_paths,
+        splits_offsets.len(),
+    )
+    .unwrap();
+    let counts_before = tag_advisor_counts(field);
     let agg_limits = searcher_context.get_aggregation_limits();
     single_doc_mapping_leaf_search(
         searcher_context.clone(),
@@ -1211,7 +1222,7 @@ async fn leaf_tag_advisor_counts(
     .await
     .unwrap();
 
-    let counts_after = kind_tag_advisor_counts();
+    let counts_after = tag_advisor_counts(field);
     crate::tag_advisor::FieldCounts {
         queries: counts_after.queries - counts_before.queries,
         evaluated_splits: counts_after.evaluated_splits - counts_before.evaluated_splits,
@@ -1252,7 +1263,7 @@ async fn test_leaf_tag_advisor_on_splits() -> anyhow::Result<()> {
     // A single term, warmed up on its own.
     let searcher_context = new_searcher_context();
     assert_eq!(
-        leaf_tag_advisor_counts(&test_sandbox, &searcher_context, "kind:alert",).await,
+        leaf_tag_advisor_counts(&test_sandbox, &searcher_context, "kind:alert", "kind", &[]).await,
         crate::tag_advisor::FieldCounts {
             queries: 0,
             evaluated_splits: 4,
@@ -1263,7 +1274,7 @@ async fn test_leaf_tag_advisor_on_splits() -> anyhow::Result<()> {
     );
     // The same request again is answered from the leaf cache: no split is evaluated.
     assert_eq!(
-        leaf_tag_advisor_counts(&test_sandbox, &searcher_context, "kind:alert",).await,
+        leaf_tag_advisor_counts(&test_sandbox, &searcher_context, "kind:alert", "kind", &[]).await,
         crate::tag_advisor::FieldCounts {
             queries: 0,
             evaluated_splits: 0,
@@ -1278,6 +1289,8 @@ async fn test_leaf_tag_advisor_on_splits() -> anyhow::Result<()> {
             &test_sandbox,
             &new_searcher_context(),
             "kind: IN [alert event other]",
+            "kind",
+            &[],
         )
         .await,
         crate::tag_advisor::FieldCounts {
@@ -1294,6 +1307,8 @@ async fn test_leaf_tag_advisor_on_splits() -> anyhow::Result<()> {
             &test_sandbox,
             &new_searcher_context(),
             "kind:incident AND body:doc",
+            "kind",
+            &[],
         )
         .await,
         crate::tag_advisor::FieldCounts {
@@ -1303,6 +1318,116 @@ async fn test_leaf_tag_advisor_on_splits() -> anyhow::Result<()> {
             untaggable_splits: 1,
             unevaluated_splits: 0,
         }
+    );
+    test_sandbox.assert_quit().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_leaf_tag_advisor_on_json_paths() -> anyhow::Result<()> {
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+            mode: dynamic
+            dynamic_mapping:
+                tokenizer: raw
+                expand_dots: true
+        "#;
+    let test_sandbox = TestSandbox::create(
+        "leaf-tag-advisor-on-json-paths",
+        doc_mapping_yaml,
+        "{}",
+        &[],
+    )
+    .await?;
+    for service in ["api", "web", "db"] {
+        // Other paths with many values share the term dictionary of the dynamic field.
+        let docs: Vec<JsonValue> = (0..20)
+            .map(|i| {
+                json!({
+                    "source": {"service": service, "code": 4624},
+                    "trace_id": format!("{service}-{i}"),
+                    "body": "doc",
+                })
+            })
+            .collect();
+        test_sandbox.add_documents(docs).await?;
+    }
+    // A split with more distinct values than a tag field can record: the packager limit is 6 in
+    // tests.
+    let docs: Vec<JsonValue> = (0..10)
+        .map(|i| json!({"source": {"service": format!("service-{i}"), "code": i}}))
+        .collect();
+    test_sandbox.add_documents(docs).await?;
+
+    let new_searcher_context =
+        || Arc::new(SearcherContext::new(SearcherConfig::default(), None, None));
+    let json_paths = ["source.service", "source.code"];
+
+    assert_eq!(
+        leaf_tag_advisor_counts(
+            &test_sandbox,
+            &new_searcher_context(),
+            "source.service:api",
+            "source.service",
+            &json_paths,
+        )
+        .await,
+        crate::tag_advisor::FieldCounts {
+            queries: 0,
+            evaluated_splits: 4,
+            prunable_splits: 2,
+            untaggable_splits: 1,
+            unevaluated_splits: 0,
+        }
+    );
+    assert_eq!(
+        leaf_tag_advisor_counts(
+            &test_sandbox,
+            &new_searcher_context(),
+            "source.service: IN [api web other] AND body:doc",
+            "source.service",
+            &json_paths,
+        )
+        .await,
+        crate::tag_advisor::FieldCounts {
+            queries: 0,
+            evaluated_splits: 4,
+            prunable_splits: 1,
+            untaggable_splits: 1,
+            unevaluated_splits: 0,
+        }
+    );
+    // Numbers are indexed as numbers in the dynamic field and looked up as such by the query.
+    assert_eq!(
+        leaf_tag_advisor_counts(
+            &test_sandbox,
+            &new_searcher_context(),
+            "source.code:4624",
+            "source.code",
+            &json_paths,
+        )
+        .await,
+        crate::tag_advisor::FieldCounts {
+            queries: 0,
+            evaluated_splits: 4,
+            prunable_splits: 0,
+            untaggable_splits: 1,
+            unevaluated_splits: 0,
+        }
+    );
+    // A path that is not listed is not evaluated.
+    assert_eq!(
+        leaf_tag_advisor_counts(
+            &test_sandbox,
+            &new_searcher_context(),
+            "source.service:api AND trace_id:api-1",
+            "trace_id",
+            &json_paths,
+        )
+        .await,
+        crate::tag_advisor::FieldCounts::default()
     );
     test_sandbox.assert_quit().await;
     Ok(())
