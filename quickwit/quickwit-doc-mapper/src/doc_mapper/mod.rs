@@ -128,6 +128,12 @@ impl ExactSetAutomaton {
             .binary_search_by(|term| term.as_slice().cmp(serialized_value_bytes))
             .is_ok()
     }
+
+    /// Returns true if the set contains a term whose serialized value bytes start with `prefix`.
+    pub fn contains_prefix(&self, prefix: &[u8]) -> bool {
+        let index = self.terms.partition_point(|term| term.as_slice() < prefix);
+        matches!(self.terms.get(index), Some(term) if term.starts_with(prefix))
+    }
 }
 
 impl TantivyFstAutomaton for ExactSetAutomaton {
@@ -237,6 +243,26 @@ impl WarmupInfo {
         let serialized_value_bytes = term.serialized_value_bytes();
         automatons.iter().any(|automaton| match automaton {
             Automaton::TermSet(term_set) => term_set.contains(serialized_value_bytes),
+            Automaton::Regex(..) | Automaton::JsonNumberWildcard(..) => false,
+        })
+    }
+
+    /// Returns true if warming up fetches the term dictionary block of at least one term of the
+    /// field whose serialized value bytes start with `prefix`, either as a single term or as part
+    /// of a term set.
+    pub fn warms_up_term_with_prefix(&self, field: Field, prefix: &[u8]) -> bool {
+        if let Some(terms) = self.terms_grouped_by_field.get(&field)
+            && terms
+                .keys()
+                .any(|term| term.serialized_value_bytes().starts_with(prefix))
+        {
+            return true;
+        }
+        let Some(automatons) = self.automatons_grouped_by_field.get(&field) else {
+            return false;
+        };
+        automatons.iter().any(|automaton| match automaton {
+            Automaton::TermSet(term_set) => term_set.contains_prefix(prefix),
             Automaton::Regex(..) | Automaton::JsonNumberWildcard(..) => false,
         })
     }
@@ -831,6 +857,46 @@ mod tests {
         let mut wi_cloned = wi_base.clone();
         wi_cloned.merge(wi_2);
         assert_eq!(wi_cloned, wi_base);
+    }
+
+    #[test]
+    fn test_warms_up_term_with_prefix() {
+        let field = Field::from_field_id(1);
+        let other_field = Field::from_field_id(2);
+        let json_term = |json_path: &str, value: &str| {
+            let mut term = Term::from_field_json_path(field, json_path, false);
+            term.append_type_and_str(value);
+            term
+        };
+        let path_prefix = |json_path: &str| {
+            Term::from_field_json_path(field, json_path, false)
+                .serialized_value_bytes()
+                .to_vec()
+        };
+        let mut warmup_info = WarmupInfo::default();
+        assert!(!warmup_info.warms_up_term_with_prefix(field, &path_prefix("a")));
+
+        warmup_info
+            .terms_grouped_by_field
+            .entry(field)
+            .or_default()
+            .insert(json_term("a", "x"), false);
+        let term_set_terms = [json_term("b", "x"), json_term("d", "y")];
+        let term_set = ExactSetAutomaton::try_from_terms(&term_set_terms).unwrap();
+        warmup_info
+            .automatons_grouped_by_field
+            .entry(field)
+            .or_default()
+            .insert(Automaton::TermSet(term_set));
+
+        assert!(warmup_info.warms_up_term_with_prefix(field, &path_prefix("a")));
+        assert!(warmup_info.warms_up_term_with_prefix(field, &path_prefix("b")));
+        assert!(warmup_info.warms_up_term_with_prefix(field, &path_prefix("d")));
+        // `c` sorts between the terms of the set, and `ab` is a longer path than `a`.
+        assert!(!warmup_info.warms_up_term_with_prefix(field, &path_prefix("c")));
+        assert!(!warmup_info.warms_up_term_with_prefix(field, &path_prefix("ab")));
+        assert!(!warmup_info.warms_up_term_with_prefix(field, &path_prefix("e")));
+        assert!(!warmup_info.warms_up_term_with_prefix(other_field, &path_prefix("a")));
     }
 
     #[test]

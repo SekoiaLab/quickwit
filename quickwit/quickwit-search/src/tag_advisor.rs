@@ -31,12 +31,12 @@
 //! `QW_TAG_FIELD_ADVISOR_SAMPLE_RATE` to evaluate splits for only a fraction of the leaf requests.
 //!
 //! JSON paths cannot be tag fields: a path must first be declared as a top-level field. To measure
-//! what that would bring, the advisor evaluates a list of JSON paths as if they were `raw` text
-//! fields holding the values of the path. Only listed paths are evaluated, so that the number of
-//! series stays bounded. The list defaults to [`DEFAULT_JSON_PATHS`]. Set
-//! `QW_TAG_FIELD_ADVISOR_JSON_PATHS` to replace it with other paths separated by commas (for
-//! example `QW_TAG_FIELD_ADVISOR_JSON_PATHS=service.name,event.kind`), or to an empty value to
-//! evaluate no JSON path.
+//! what that would bring, the advisor evaluates a list of JSON paths as if they were declared as
+//! `raw` text fields, or as integer fields for the splits where the path holds integers. Only
+//! listed paths are evaluated, so that the number of series stays bounded. The list defaults to
+//! [`DEFAULT_JSON_PATHS`]. Set `QW_TAG_FIELD_ADVISOR_JSON_PATHS` to replace it with other paths
+//! separated by commas (for example `QW_TAG_FIELD_ADVISOR_JSON_PATHS=service.name,event.kind`), or
+//! to an empty value to evaluate no JSON path.
 
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound;
@@ -51,8 +51,7 @@ use quickwit_doc_mapper::{DocMapper, WarmupInfo};
 use quickwit_query::find_field_or_hit_dynamic;
 use quickwit_query::query_ast::QueryAst;
 use quickwit_query::tokenizers::RAW_TOKENIZER_NAME;
-use tantivy::json_utils::convert_to_fast_value_and_append_to_json_term;
-use tantivy::schema::{Field, FieldType, JsonObjectOptions, Schema, Term};
+use tantivy::schema::{Field, FieldType, JsonObjectOptions, Schema, Term, Type};
 use tantivy::termdict::TermDictionary;
 use tantivy::{HasLen, InvertedIndexReader, Searcher};
 use tracing::warn;
@@ -449,12 +448,16 @@ fn prune_outcome(
     }
 }
 
-/// Same as [`evaluate_field`] for a JSON path, as if the path was declared as a `raw` text field.
+/// Same as [`evaluate_field`] for a JSON path, as if the path was declared as a top-level field:
+/// a `raw` text field if the split holds strings for it, an integer field if it holds integers.
 ///
-/// The term dictionary of the JSON field holds the terms of all its paths, so the values of the
-/// path are counted as the terms between the first and the last term of the path. A value is
-/// present if one of the terms the query looks up for it is: the query looks up both the string and
-/// the number or boolean the value can be parsed as.
+/// A field holds values of a single type, and the values of other types would be rejected at
+/// indexing. A split where the path holds values of several types, or only floats, booleans or
+/// dates, which no tag field can hold, is not evaluated.
+///
+/// The term dictionary of the JSON field holds the terms of all its paths, sorted by path, then
+/// by type: the values of the path are the terms between the first and the last term of the
+/// path.
 fn evaluate_json_path(
     searcher: &Searcher,
     warmup_info: &WarmupInfo,
@@ -467,84 +470,120 @@ fn evaluate_json_path(
         raw_json_path.json_path,
         raw_json_path.json_options.is_expand_dots_enabled(),
     );
+    let path_prefix = path_term.serialized_value_bytes();
     let inverted_indexes = searcher
         .segment_readers()
         .iter()
         .map(|segment_reader| segment_reader.inverted_index(raw_json_path.field))
         .collect::<tantivy::Result<Vec<_>>>()
         .ok()?;
-    // The terms the query looks up for each value, restricted to the ones the warmup fetched.
-    let mut terms_per_value: Vec<(&String, Vec<Term>)> = Vec::new();
-    let mut are_values_warmed_up = true;
-    if let Some(filter) = &candidate.filter {
-        for value in &filter.values {
-            let terms: Vec<Term> = json_value_terms(&path_term, value)
-                .into_iter()
-                .filter(|term| warmup_info.warms_up_term(term))
-                .collect();
-            are_values_warmed_up &= !terms.is_empty();
-            terms_per_value.push((value, terms));
+    let is_path_warmed_up = warmup_info.warms_up_term_with_prefix(raw_json_path.field, path_prefix);
+    let limit = MAX_VALUES_PER_TAG_FIELD as u64;
+    let mut term_counts = JsonPathTermCounts::default();
+    for inverted_index in &inverted_indexes {
+        match count_json_path_terms(
+            inverted_index.terms(),
+            path_prefix,
+            is_path_warmed_up,
+            limit,
+        )? {
+            JsonPathTerms::MoreThanLimit => return Some(SplitOutcome::Untaggable),
+            JsonPathTerms::Counted(segment_term_counts) => term_counts.add(segment_term_counts),
         }
     }
-    let mut warmed_up_keys: Vec<&[u8]> = terms_per_value
-        .iter()
-        .flat_map(|(_, terms)| terms.iter().map(Term::serialized_value_bytes))
-        .collect();
-    if let Some(terms) = warmup_info.terms_grouped_by_field.get(&raw_json_path.field) {
-        warmed_up_keys.extend(terms.keys().map(Term::serialized_value_bytes));
-    }
-    let limit = MAX_VALUES_PER_TAG_FIELD as u64;
-    let mut num_values = 0;
-    for inverted_index in &inverted_indexes {
-        num_values += count_json_path_terms(
-            inverted_index.terms(),
-            path_term.serialized_value_bytes(),
-            &warmed_up_keys,
-            limit,
-        )?;
-    }
-    if num_values > limit {
+    // Same count as the packager, which records no tag for the field above the limit.
+    if term_counts.strs > limit || term_counts.integers > limit {
         return Some(SplitOutcome::Untaggable);
     }
+    let value_type = term_counts.value_type()?;
     let Some(filter) = &candidate.filter else {
         return Some(SplitOutcome::NotPrunable);
     };
-    if !are_values_warmed_up {
-        return None;
-    }
+    let Some(value_type) = value_type else {
+        // The split has no value for the path.
+        return Some(prune_outcome(candidate, filter, &[]));
+    };
     let mut present_values = Vec::new();
-    for (value, terms) in terms_per_value {
-        if is_any_term_present(&inverted_indexes, &terms)? {
+    for value in &filter.values {
+        let term = json_value_term(&path_term, value_type, value)?;
+        if !warmup_info.warms_up_term(&term) {
+            return None;
+        }
+        if is_term_present(&inverted_indexes, &term)? {
             present_values.push(value.clone());
         }
     }
     Some(prune_outcome(candidate, filter, &present_values))
 }
 
-/// Returns the terms a query looks up for a value of a JSON path: the string, and the number,
-/// boolean or date the value can be parsed as.
-fn json_value_terms(path_term: &Term, value: &str) -> Vec<Term> {
-    let mut str_term = path_term.clone();
-    str_term.append_type_and_str(value);
-    let mut terms = vec![str_term];
-    if let Some(fast_value_term) =
-        convert_to_fast_value_and_append_to_json_term(path_term, value, true)
-    {
-        terms.push(fast_value_term);
-    }
-    terms
+/// The type of field a JSON path could be declared as to become a tag field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonValueType {
+    Str,
+    Integer,
 }
 
-/// Returns true if one of the terms is in one of the inverted indexes.
-fn is_any_term_present(
-    inverted_indexes: &[Arc<InvertedIndexReader>],
-    terms: &[Term],
-) -> Option<bool> {
-    for inverted_index in inverted_indexes {
-        for term in terms {
-            if inverted_index.get_term_info(term).ok()?.is_some() {
-                return Some(true);
+/// The number of terms of a JSON path, by type.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct JsonPathTermCounts {
+    strs: u64,
+    /// Tantivy indexes integers as i64, or as u64 above `i64::MAX`.
+    integers: u64,
+    /// Floats, booleans and dates, which no tag field can hold.
+    others: u64,
+}
+
+impl JsonPathTermCounts {
+    fn add(&mut self, other: JsonPathTermCounts) {
+        self.strs += other.strs;
+        self.integers += other.integers;
+        self.others += other.others;
+    }
+
+    /// Returns the type of field the path could be declared as, `Some(None)` if the path has no
+    /// term, or `None` if no tag field can hold its values.
+    fn value_type(&self) -> Option<Option<JsonValueType>> {
+        match (self.strs, self.integers, self.others) {
+            (0, 0, 0) => Some(None),
+            (_, 0, 0) => Some(Some(JsonValueType::Str)),
+            (0, _, 0) => Some(Some(JsonValueType::Integer)),
+            _ => None,
+        }
+    }
+}
+
+/// Returns the term holding a value of a JSON path of the given type, or `None` if the value
+/// cannot be a value of this type.
+///
+/// Integers are only converted when written the way the packager writes their tags, so that the
+/// presence of the term matches the presence of the tag.
+fn json_value_term(path_term: &Term, value_type: JsonValueType, value: &str) -> Option<Term> {
+    let mut term = path_term.clone();
+    match value_type {
+        JsonValueType::Str => term.append_type_and_str(value),
+        JsonValueType::Integer => {
+            if let Ok(number) = value.parse::<i64>() {
+                if number.to_string() != value {
+                    return None;
+                }
+                term.append_type_and_fast_value(number);
+            } else {
+                let number: u64 = value.parse().ok()?;
+                if number.to_string() != value {
+                    return None;
+                }
+                term.append_type_and_fast_value(number);
             }
+        }
+    }
+    Some(term)
+}
+
+/// Returns true if the term is in one of the inverted indexes.
+fn is_term_present(inverted_indexes: &[Arc<InvertedIndexReader>], term: &Term) -> Option<bool> {
+    for inverted_index in inverted_indexes {
+        if inverted_index.get_term_info(term).ok()?.is_some() {
+            return Some(true);
         }
     }
     Some(false)
@@ -553,24 +592,40 @@ fn is_any_term_present(
 /// Length of the empty block ending the blocks of a term dictionary.
 const SSTABLE_END_MARKER_LEN: usize = 4;
 
+/// The terms of a JSON path in a term dictionary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonPathTerms {
+    /// The path has more strings or more integers than the limit.
+    MoreThanLimit,
+    Counted(JsonPathTermCounts),
+}
+
+/// Returns the smallest key greater than all the keys starting with `prefix`, whose last byte is
+/// below `u8::MAX`.
+fn key_after_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut key = prefix.to_vec();
+    let last_byte = key.last_mut()?;
+    *last_byte = last_byte.checked_add(1)?;
+    Some(key)
+}
+
 /// Counts the terms of a term dictionary that start with `path_prefix`, the serialized JSON path
-/// followed by its end marker, up to `limit + 1`. Returns `None` if it cannot tell whether there
-/// are more than `limit` terms without reading data the warmup did not fetch.
+/// followed by its end marker. Returns `None` if it cannot count them without reading data the
+/// warmup did not fetch.
 ///
 /// Reading a term dictionary block that the warmup did not fetch fails, so the terms are only
-/// counted when all the terms of the path are in a block fetched for one of `warmed_up_keys`.
-/// Otherwise, the block index, which is in memory, can still show that the path has more than
-/// `limit` terms.
+/// read when the path lies in a single block and `is_path_warmed_up` tells that the warmup fetched
+/// the block of a term of the path. Otherwise, the block index, which is in memory, can still show
+/// that the path has more strings or more integers than `limit`.
 fn count_json_path_terms(
     term_dictionary: &TermDictionary,
     path_prefix: &[u8],
-    warmed_up_keys: &[&[u8]],
+    is_path_warmed_up: bool,
     limit: u64,
-) -> Option<u64> {
+) -> Option<JsonPathTerms> {
     // The end marker of a JSON path is the byte 0: the terms of the path sort before the prefix
     // ending with the byte 1.
-    let mut path_end = path_prefix.to_vec();
-    *path_end.last_mut()? += 1;
+    let path_end = key_after_prefix(path_prefix)?;
     let path_range = (
         Bound::Included(path_prefix),
         Bound::Excluded(path_end.as_slice()),
@@ -579,7 +634,29 @@ fn count_json_path_terms(
     // term after it.
     let path_blocks = term_dictionary.file_slice_for_range(path_range, None);
     if path_blocks.is_empty() {
-        return Some(0);
+        return Some(JsonPathTerms::Counted(JsonPathTermCounts::default()));
+    }
+    // The terms of a type follow the path. With a limit, the slice stops at the block holding the
+    // term `limit` terms after the start of the second block. If that block comes before the last
+    // block of the type, the type has more than `limit` terms. The slices then differ by at least
+    // a block, not only by the end marker of the dictionary, which the slice without a limit holds
+    // when no term sorts after the type.
+    for value_type in [Type::Str, Type::I64, Type::U64] {
+        let mut type_prefix = path_prefix.to_vec();
+        type_prefix.push(value_type.to_code());
+        let type_end = key_after_prefix(&type_prefix)?;
+        let type_range = (
+            Bound::Included(type_prefix.as_slice()),
+            Bound::Excluded(type_end.as_slice()),
+        );
+        let limited_type_blocks = term_dictionary.file_slice_for_range(type_range, Some(limit));
+        let type_blocks = term_dictionary.file_slice_for_range(type_range, None);
+        if limited_type_blocks.len() + SSTABLE_END_MARKER_LEN < type_blocks.len() {
+            return Some(JsonPathTerms::MoreThanLimit);
+        }
+    }
+    if !is_path_warmed_up {
+        return None;
     }
     // When no term sorts after the path, the slice of its blocks also holds the end marker of the
     // dictionary.
@@ -594,23 +671,13 @@ fn count_json_path_terms(
     } else {
         path_blocks.len()
     };
-    // With a limit, the slice stops at the block holding the term `limit` terms after the start
-    // of the second block, without the end marker. If that block comes before the last block of
-    // the path, the path has more than `limit` terms.
-    let limited_path_blocks = term_dictionary.file_slice_for_range(path_range, Some(limit));
-    if limited_path_blocks.len() < path_blocks_len {
-        return Some(limit + 1);
-    }
-    // A warmed up key of the path lies in one of the blocks of the path: if its block is as long
-    // as the blocks of the path, it is the only one.
-    let is_single_warmed_up_block = warmed_up_keys.iter().any(|key| {
-        key.starts_with(path_prefix)
-            && term_dictionary
-                .file_slice_for_range((Bound::Included(*key), Bound::Included(*key)), None)
-                .len()
-                == path_blocks_len
-    });
-    if !is_single_warmed_up_block {
+    // The block holding the first term of the path. If it is as long as the blocks of the path, it
+    // is the only one, and the warmed up term of the path is in it.
+    let first_path_block = term_dictionary.file_slice_for_range(
+        (Bound::Included(path_prefix), Bound::Included(path_prefix)),
+        None,
+    );
+    if first_path_block.len() != path_blocks_len {
         return None;
     }
     // Bound the stream by a term of the block, so that it reads the block only.
@@ -628,11 +695,16 @@ fn count_json_path_terms(
         path_terms.lt(&path_end)
     };
     let mut term_stream = path_terms.into_stream().ok()?;
-    let mut num_terms = 0;
-    while num_terms <= limit && term_stream.advance() {
-        num_terms += 1;
+    let mut term_counts = JsonPathTermCounts::default();
+    while term_stream.advance() {
+        let type_code = term_stream.key().get(path_prefix.len()).copied();
+        match type_code.and_then(Type::from_code) {
+            Some(Type::Str) => term_counts.strs += 1,
+            Some(Type::I64 | Type::U64) => term_counts.integers += 1,
+            _ => term_counts.others += 1,
+        }
     }
-    Some(num_terms)
+    Some(JsonPathTerms::Counted(term_counts))
 }
 
 /// Converts a tag value into the term it designates.
@@ -878,16 +950,37 @@ mod tests {
 
     #[test]
     fn test_evaluate_json_path_numbers() {
-        // The query looks up both the string and the number.
-        for docs in [[r#"{"code": 4624}"#], [r#"{"code": "4624"}"#]] {
-            assert_eq!(
-                evaluate(&docs, "code:4624"),
-                [("code".to_string(), Some(SplitOutcome::NotPrunable))]
-            );
-            assert_eq!(
-                evaluate(&docs, "code:4625"),
-                [("code".to_string(), Some(SplitOutcome::Prunable))]
-            );
+        // A path holding integers is evaluated as an integer field.
+        let integers = [r#"{"code": 4624}"#];
+        assert_eq!(
+            evaluate(&integers, "code:4624"),
+            [("code".to_string(), Some(SplitOutcome::NotPrunable))]
+        );
+        assert_eq!(
+            evaluate(&integers, "code:4625"),
+            [("code".to_string(), Some(SplitOutcome::Prunable))]
+        );
+        // The query matches the integer, but the tag of the integer field would be `code:4624`.
+        assert_eq!(
+            evaluate(&integers, "code:04624"),
+            [("code".to_string(), None)]
+        );
+        // A path holding strings is evaluated as a `raw` text field.
+        let strs = [r#"{"code": "4624"}"#];
+        assert_eq!(
+            evaluate(&strs, "code:4624"),
+            [("code".to_string(), Some(SplitOutcome::NotPrunable))]
+        );
+        assert_eq!(
+            evaluate(&strs, "code:04624"),
+            [("code".to_string(), Some(SplitOutcome::Prunable))]
+        );
+        // No tag field can hold strings and integers, or floats.
+        for docs in [
+            [r#"{"code": 4624}"#, r#"{"code": "logon"}"#],
+            [r#"{"code": 1.5}"#, r#"{"code": 2.5}"#],
+        ] {
+            assert_eq!(evaluate(&docs, "code:4624"), [("code".to_string(), None)]);
         }
     }
 
@@ -901,6 +994,14 @@ mod tests {
             evaluate(&many_values, "service.name:other"),
             [("service.name".to_string(), Some(SplitOutcome::Untaggable))]
         );
+        let many_integers: Vec<String> = (0..=MAX_VALUES_PER_TAG_FIELD)
+            .map(|i| format!(r#"{{"code": {i}}}"#))
+            .collect();
+        let many_integers: Vec<&str> = many_integers.iter().map(String::as_str).collect();
+        assert_eq!(
+            evaluate(&many_integers, "code:5"),
+            [("code".to_string(), Some(SplitOutcome::Untaggable))]
+        );
         // The values of other paths do not count.
         let other_paths: Vec<String> = (0..=MAX_VALUES_PER_TAG_FIELD)
             .map(|i| format!(r#"{{"service": {{"name": "api", "id": "id-{i}"}}, "a": "{i}"}}"#))
@@ -909,6 +1010,21 @@ mod tests {
         assert_eq!(
             evaluate(&other_paths, "service.name:other"),
             [("service.name".to_string(), Some(SplitOutcome::Prunable))]
+        );
+    }
+
+    #[test]
+    fn test_evaluate_json_path_too_many_values() {
+        let docs = [r#"{"service": {"name": "api"}}"#];
+        let values: Vec<String> = (0..=MAX_ADVISOR_VALUES_PER_FIELD)
+            .map(|i| format!("service-{i}"))
+            .collect();
+        // The values are warmed up as a term set, which tells that the block of the path was
+        // fetched.
+        let user_query = format!("service.name: IN [{}]", values.join(" "));
+        assert_eq!(
+            evaluate(&docs, &user_query),
+            [("service.name".to_string(), Some(SplitOutcome::NotPrunable))]
         );
     }
 
@@ -934,12 +1050,22 @@ mod tests {
         // Enough terms to fill many term dictionary blocks.
         let docs: Vec<String> = (0..5_000)
             .map(|i| {
-                format!(
-                    r#"{{"a": "a-{i:05}", "b": "b-{i:05}", "c": "c-{i:05}", "small": "{}", "z": "{}"}}"#,
-                    i % 3,
+                let mixed = if i % 3 == 0 {
+                    serde_json::json!(7)
+                } else {
+                    serde_json::json!("x")
+                };
+                serde_json::json!({
+                    "a": format!("a-{i:05}"),
+                    "b": format!("b-{i:05}"),
+                    "c": format!("c-{i:05}"),
+                    "mixed": mixed,
+                    "n": i,
+                    "small": format!("{}", i % 3),
                     // The last path, with fewer terms than the limit in several blocks.
-                    format!("{:03}{}", i % 500, "x".repeat(64)),
-                )
+                    "z": format!("{:03}{}", i % 500, "x".repeat(64)),
+                })
+                .to_string()
             })
             .collect();
         let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
@@ -952,37 +1078,35 @@ mod tests {
         let term_dictionary = inverted_index.terms();
         let path_term =
             |json_path: &str| Term::from_field_json_path(dynamic_field, json_path, true);
-        let count = |json_path: &str, warmed_up_terms: &[Term]| {
-            let warmed_up_keys: Vec<&[u8]> = warmed_up_terms
-                .iter()
-                .map(Term::serialized_value_bytes)
-                .collect();
+        let count = |json_path: &str, is_path_warmed_up: bool| {
             count_json_path_terms(
                 term_dictionary,
                 path_term(json_path).serialized_value_bytes(),
-                &warmed_up_keys,
+                is_path_warmed_up,
                 1_000,
             )
         };
-        let value_term = |json_path: &str, value: &str| {
-            let mut term = path_term(json_path);
-            term.append_type_and_str(value);
-            term
+        let counted = |strs: u64, integers: u64| {
+            Some(JsonPathTerms::Counted(JsonPathTermCounts {
+                strs,
+                integers,
+                others: 0,
+            }))
         };
-        // The block index shows that the path has more terms than the limit, whatever was
-        // warmed up.
-        assert_eq!(count("b", &[]), Some(1_001));
-        assert_eq!(count("b", &[value_term("b", "b-00000")]), Some(1_001));
+        // The block index shows that the path has more strings or integers than the limit,
+        // whatever was warmed up.
+        for json_path in ["b", "n"] {
+            assert_eq!(count(json_path, false), Some(JsonPathTerms::MoreThanLimit));
+            assert_eq!(count(json_path, true), Some(JsonPathTerms::MoreThanLimit));
+        }
         // A small path is counted if its block was warmed up.
-        assert_eq!(count("small", &[value_term("small", "1")]), Some(3));
-        // The warmup of a missing value fetches the block it would be in.
-        assert_eq!(count("small", &[value_term("small", "1a")]), Some(3));
-        assert_eq!(count("small", &[]), None);
-        assert_eq!(count("small", &[value_term("b", "b-04999")]), None);
+        assert_eq!(count("small", true), counted(3, 0));
+        assert_eq!(count("small", false), None);
+        assert_eq!(count("mixed", true), counted(1, 1));
         // The blocks of the last path end with the end marker of the dictionary, which does not
         // count as a block of the path.
-        let z_value = format!("{:03}{}", 0, "x".repeat(64));
-        let z_key = value_term("z", &z_value);
+        let mut z_key = path_term("z");
+        z_key.append_type_and_str(&format!("{:03}{}", 0, "x".repeat(64)));
         let z_block_len = term_dictionary
             .file_slice_for_range(
                 (
@@ -1002,11 +1126,14 @@ mod tests {
             )
             .len();
         assert!(z_block_len + SSTABLE_END_MARKER_LEN < z_blocks_len);
-        assert_eq!(count("z", &[z_key]), None);
-        // A path after all the terms, and missing paths between two others.
-        assert_eq!(count("zzz", &[]), Some(0));
-        assert_eq!(count("ab", &[value_term("ab", "x")]), Some(0));
-        assert_eq!(count("smallest", &[value_term("smallest", "x")]), Some(0));
+        assert_eq!(count("z", true), None);
+        // A path after all the terms needs no read. Missing paths between two others are found
+        // missing in the block a term of the path would be in.
+        assert_eq!(count("zzz", false), counted(0, 0));
+        for json_path in ["ab", "smallest"] {
+            assert_eq!(count(json_path, true), counted(0, 0));
+            assert_eq!(count(json_path, false), None);
+        }
     }
 
     #[test]
