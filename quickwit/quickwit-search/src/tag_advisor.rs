@@ -477,16 +477,21 @@ fn evaluate_json_path(
         .map(|segment_reader| segment_reader.inverted_index(raw_json_path.field))
         .collect::<tantivy::Result<Vec<_>>>()
         .ok()?;
-    let is_path_warmed_up = warmup_info.warms_up_term_with_prefix(raw_json_path.field, path_prefix);
+    let warmed_up_path_terms =
+        warmup_info.warmed_up_terms_with_prefix(raw_json_path.field, path_prefix);
     let limit = MAX_VALUES_PER_TAG_FIELD as u64;
     let mut term_counts = JsonPathTermCounts::default();
     for inverted_index in &inverted_indexes {
-        match count_json_path_terms(
-            inverted_index.terms(),
-            path_prefix,
-            is_path_warmed_up,
-            limit,
-        )? {
+        let term_dictionary = inverted_index.terms();
+        // The warmup fetched the block of a term of the path only if the term sorts before the end
+        // of the last block: the block index, in memory, tells it without reading any block.
+        let is_path_warmed_up = warmed_up_path_terms.iter().any(|term_bytes| {
+            let term_range = (Bound::Included(*term_bytes), Bound::Included(*term_bytes));
+            !term_dictionary
+                .file_slice_for_range(term_range, None)
+                .is_empty()
+        });
+        match count_json_path_terms(term_dictionary, path_prefix, is_path_warmed_up, limit)? {
             JsonPathTerms::MoreThanLimit => return Some(SplitOutcome::Untaggable),
             JsonPathTerms::Counted(segment_term_counts) => term_counts.add(segment_term_counts),
         }
