@@ -360,8 +360,7 @@ quickwit-serve = { path = "quickwit-serve" }
 quickwit-storage = { path = "quickwit-storage" }
 
 
-# TODO: tag once SekoiaLab/tantivy#14 is merged.
-tantivy = { git = "https://github.com/SekoiaLab/tantivy.git", rev = "e37fb03baa0060c9ad73dd95a2bd3c434899613a", default-features = false, features = [
+tantivy = { git = "https://github.com/SekoiaLab/tantivy.git", tag = "v0.27.0_20261210", default-features = false, features = [
   "lz4-compression",
   "mmap",
   "quickwit",

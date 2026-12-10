@@ -1286,7 +1286,7 @@ version = "3.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "89ec27229c38ed0eb3c0feee3d2c1d6a4379ae44f418a29a658890e062d8f365"
 dependencies = [
- "darling 0.20.11",
+ "darling 0.21.3",
  "ident_case",
  "prettyplease",
  "proc-macro2",
@@ -2141,7 +2141,6 @@ dependencies = [
  "ident_case",
  "proc-macro2",
  "quote",
- "strsim",
  "syn 2.0.114",
 ]
 
@@ -2655,7 +2654,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4043,7 +4042,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4097,7 +4096,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -5315,7 +5314,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 [[package]]
 name = "ownedbytes"
 version = "0.9.0"
-source = "git+https://github.com/SekoiaLab/tantivy.git?rev=e37fb03baa0060c9ad73dd95a2bd3c434899613a#e37fb03baa0060c9ad73dd95a2bd3c434899613a"
+source = "git+https://github.com/SekoiaLab/tantivy.git?tag=v0.27.0_20261210#81f3debadaf3926ed388aea03416f98ac985ba18"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -7982,7 +7981,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7995,7 +7994,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.11.0",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -9227,7 +9226,7 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 [[package]]
 name = "tantivy"
 version = "0.27.0"
-source = "git+https://github.com/SekoiaLab/tantivy.git?rev=e37fb03baa0060c9ad73dd95a2bd3c434899613a#e37fb03baa0060c9ad73dd95a2bd3c434899613a"
+source = "git+https://github.com/SekoiaLab/tantivy.git?tag=v0.27.0_20261210#81f3debadaf3926ed388aea03416f98ac985ba18"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -9284,7 +9283,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.27.0"
-source = "git+https://github.com/SekoiaLab/tantivy.git?rev=e37fb03baa0060c9ad73dd95a2bd3c434899613a#e37fb03baa0060c9ad73dd95a2bd3c434899613a"
+source = "git+https://github.com/SekoiaLab/tantivy.git?tag=v0.27.0_20261210#81f3debadaf3926ed388aea03416f98ac985ba18"
 dependencies = [
  "bitpacking",
 ]
@@ -9292,7 +9291,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.27.0"
-source = "git+https://github.com/SekoiaLab/tantivy.git?rev=e37fb03baa0060c9ad73dd95a2bd3c434899613a#e37fb03baa0060c9ad73dd95a2bd3c434899613a"
+source = "git+https://github.com/SekoiaLab/tantivy.git?tag=v0.27.0_20261210#81f3debadaf3926ed388aea03416f98ac985ba18"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -9308,7 +9307,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.27.0"
-source = "git+https://github.com/SekoiaLab/tantivy.git?rev=e37fb03baa0060c9ad73dd95a2bd3c434899613a#e37fb03baa0060c9ad73dd95a2bd3c434899613a"
+source = "git+https://github.com/SekoiaLab/tantivy.git?tag=v0.27.0_20261210#81f3debadaf3926ed388aea03416f98ac985ba18"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -9330,7 +9329,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.27.0"
-source = "git+https://github.com/SekoiaLab/tantivy.git?rev=e37fb03baa0060c9ad73dd95a2bd3c434899613a#e37fb03baa0060c9ad73dd95a2bd3c434899613a"
+source = "git+https://github.com/SekoiaLab/tantivy.git?tag=v0.27.0_20261210#81f3debadaf3926ed388aea03416f98ac985ba18"
 dependencies = [
  "fnv",
  "nom 7.1.3",
@@ -9342,7 +9341,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.27.0"
-source = "git+https://github.com/SekoiaLab/tantivy.git?rev=e37fb03baa0060c9ad73dd95a2bd3c434899613a#e37fb03baa0060c9ad73dd95a2bd3c434899613a"
+source = "git+https://github.com/SekoiaLab/tantivy.git?tag=v0.27.0_20261210#81f3debadaf3926ed388aea03416f98ac985ba18"
 dependencies = [
  "futures-util",
  "itertools 0.14.0",
@@ -9355,7 +9354,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.27.0"
-source = "git+https://github.com/SekoiaLab/tantivy.git?rev=e37fb03baa0060c9ad73dd95a2bd3c434899613a#e37fb03baa0060c9ad73dd95a2bd3c434899613a"
+source = "git+https://github.com/SekoiaLab/tantivy.git?tag=v0.27.0_20261210#81f3debadaf3926ed388aea03416f98ac985ba18"
 dependencies = [
  "murmurhash32",
  "tantivy-common",
@@ -9364,7 +9363,7 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.7.0"
-source = "git+https://github.com/SekoiaLab/tantivy.git?rev=e37fb03baa0060c9ad73dd95a2bd3c434899613a#e37fb03baa0060c9ad73dd95a2bd3c434899613a"
+source = "git+https://github.com/SekoiaLab/tantivy.git?tag=v0.27.0_20261210#81f3debadaf3926ed388aea03416f98ac985ba18"
 dependencies = [
  "serde",
 ]
@@ -9379,7 +9378,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.3",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
