@@ -23,8 +23,8 @@ use quickwit_doc_mapper::tag_pruning::extract_tags_from_query;
 use quickwit_indexing::TestSandbox;
 use quickwit_opentelemetry::otlp::TraceId;
 use quickwit_proto::search::{
-    CountHits, LeafListTermsResponse, ListTermsRequest, PartialHit, SearchRequest, SortByValue,
-    SortDatetimeFormat, SortField, SortOrder, SortValue,
+    CountHits, LeafListTermsResponse, LeafSearchResponse, ListTermsRequest, PartialHit,
+    SearchRequest, SortByValue, SortDatetimeFormat, SortField, SortOrder, SortValue,
 };
 use quickwit_query::query_ast::{
     QueryAst, qast_helper, qast_json_helper, query_ast_from_user_text,
@@ -1120,7 +1120,11 @@ async fn test_single_node_split_pruning_by_tags() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn test_search_util(test_sandbox: &TestSandbox, query: &str) -> Vec<u32> {
+/// Runs a leaf search on all the splits of the sandbox's index.
+async fn leaf_search_all_splits(
+    test_sandbox: &TestSandbox,
+    request: SearchRequest,
+) -> LeafSearchResponse {
     let splits = test_sandbox
         .metastore()
         .list_splits(ListSplitsRequest::try_from_index_uid(test_sandbox.index_uid()).unwrap())
@@ -1133,20 +1137,14 @@ async fn test_search_util(test_sandbox: &TestSandbox, query: &str) -> Vec<u32> {
         .into_iter()
         .map(|split| extract_split_and_footer_offsets(&split.split_metadata))
         .collect();
-    let request = Arc::new(SearchRequest {
-        index_id_patterns: vec![test_sandbox.index_uid().index_id.to_string()],
-        query_ast: qast_json_helper(query, &[]),
-        max_hits: 100,
-        ..Default::default()
-    });
     let searcher_context: Arc<SearcherContext> =
         Arc::new(SearcherContext::new(SearcherConfig::default(), None, None));
 
     let agg_limits = searcher_context.get_aggregation_limits();
 
-    let search_response = single_doc_mapping_leaf_search(
+    single_doc_mapping_leaf_search(
         searcher_context,
-        request,
+        Arc::new(request),
         test_sandbox.storage(),
         splits_offsets,
         test_sandbox.doc_mapper(),
@@ -1155,9 +1153,18 @@ async fn test_search_util(test_sandbox: &TestSandbox, query: &str) -> Vec<u32> {
         QueryRemainingCost::new(0),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
 
-    search_response
+async fn test_search_util(test_sandbox: &TestSandbox, query: &str) -> Vec<u32> {
+    let request = SearchRequest {
+        index_id_patterns: vec![test_sandbox.index_uid().index_id.to_string()],
+        query_ast: qast_json_helper(query, &[]),
+        max_hits: 100,
+        ..Default::default()
+    };
+    leaf_search_all_splits(test_sandbox, request)
+        .await
         .partial_hits
         .into_iter()
         .map(|partial_hit| partial_hit.doc_id)
@@ -2903,6 +2910,205 @@ async fn test_single_node_splits_by_outcome() -> anyhow::Result<()> {
     assert_eq!(outcomes.processed_from_metadata, 1);
     assert_eq!(outcomes.processed, 2);
     assert_eq!(outcomes.pruned_before_warmup, 0);
+
+    test_sandbox.assert_quit().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_single_node_always_present_fields() -> anyhow::Result<()> {
+    let index_id = "test-always-present-fields";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+              - name: kind
+                type: text
+                tokenizer: raw
+                always_present: true
+              - name: level
+                type: u64
+                fast: true
+                always_present: true
+              - name: ts
+                type: datetime
+                input_formats:
+                    - "unix_timestamp"
+                fast: true
+            timestamp_field: ts
+            index_field_presence: true
+            mode: lenient
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &["body"]).await?;
+    let base_ts = OffsetDateTime::now_utc().unix_timestamp();
+    for (split_ord, body) in ["old", "mid", "new"].into_iter().enumerate() {
+        let ts = base_ts - 1_000_000 * (2 - split_ord as i64);
+        test_sandbox
+            .add_documents(vec![
+                json!({"body": body, "kind": "a", "level": 1, "ts": ts}),
+                json!({"body": body, "kind": "b", "level": 2, "ts": ts + 1}),
+            ])
+            .await?;
+    }
+    let count = |user_query: &str| {
+        let search_request = SearchRequest {
+            index_id_patterns: vec![index_id.to_string()],
+            query_ast: qast_json_helper(user_query, &["body"]),
+            max_hits: 0,
+            count_hits: CountHits::CountAll as i32,
+            ..Default::default()
+        };
+        single_node_search(
+            search_request,
+            test_sandbox.metastore(),
+            test_sandbox.storage_resolver(),
+        )
+    };
+
+    // The exists queries become match-all queries, answered from the split metadata, whether the
+    // field is fast or relies on the field presence.
+    for user_query in ["kind:*", "level:*", "kind:* AND level:*"] {
+        let response = count(user_query).await?;
+        assert_eq!(response.num_hits, 6, "{user_query}");
+        let outcomes = response.splits_by_outcome.unwrap();
+        assert_eq!(outcomes.processed_from_metadata, 3, "{user_query}");
+        assert_eq!(outcomes.processed, 0, "{user_query}");
+    }
+
+    let response = count("NOT level:*").await?;
+    assert_eq!(response.num_hits, 0);
+
+    let response = count("level:* AND body:mid").await?;
+    assert_eq!(response.num_hits, 2);
+
+    let response = count("kind:* AND kind:b").await?;
+    assert_eq!(response.num_hits, 3);
+
+    let response = count("level:* OR body:mid").await?;
+    assert_eq!(response.num_hits, 6);
+
+    // The leaves rewrite the query on their own, for the requests where the root couldn't because
+    // the field isn't flagged in all the searched indexes.
+    let request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: qast_json_helper("level:* AND kind:*", &[]),
+        max_hits: 0,
+        count_hits: CountHits::CountAll as i32,
+        ..Default::default()
+    };
+    let leaf_response = leaf_search_all_splits(&test_sandbox, request).await;
+    assert_eq!(leaf_response.num_hits, 6);
+    let outcomes = leaf_response.splits_by_outcome.unwrap();
+    assert_eq!(outcomes.processed_from_metadata, 3);
+    assert_eq!(outcomes.processed, 0);
+
+    test_sandbox.assert_quit().await;
+    Ok(())
+}
+
+/// The root can't count from the split metadata when the request has timestamp bounds or a
+/// `search_after`, but the leaves still can once they have dropped the bounds covering the whole
+/// split, or wrapped the query in a cache node. The soft-deleted documents must not be counted.
+#[tokio::test]
+async fn test_single_node_always_present_fields_leaf_metadata_count() -> anyhow::Result<()> {
+    use quickwit_proto::metastore::{MetastoreService, SoftDeleteDocumentsRequest, SplitDocIds};
+
+    let index_id = "test-always-present-fields-leaf-metadata-count";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+              - name: kind
+                type: text
+                tokenizer: raw
+              - name: level
+                type: u64
+                fast: true
+                always_present: true
+              - name: ts
+                type: datetime
+                input_formats:
+                    - "unix_timestamp"
+                fast: true
+            timestamp_field: ts
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &["body"]).await?;
+    let base_ts = OffsetDateTime::now_utc().unix_timestamp();
+    for (split_ord, body) in ["old", "mid", "new"].into_iter().enumerate() {
+        let ts = base_ts - 1_000_000 * (2 - split_ord as i64);
+        test_sandbox
+            .add_documents(vec![
+                json!({"body": body, "kind": "a", "level": 1, "ts": ts}),
+                json!({"body": body, "kind": "b", "level": 2, "ts": ts + 1}),
+            ])
+            .await?;
+    }
+
+    // Soft-delete the first document of the "mid" split.
+    let mid_a_response = single_node_search(
+        SearchRequest {
+            index_id_patterns: vec![index_id.to_string()],
+            query_ast: qast_json_helper("body:mid AND kind:a", &[]),
+            max_hits: 10,
+            ..Default::default()
+        },
+        test_sandbox.metastore(),
+        test_sandbox.storage_resolver(),
+    )
+    .await?;
+    assert_eq!(mid_a_response.num_hits, 1);
+    let mid_a_hit = mid_a_response.hits[0].partial_hit.clone().unwrap();
+    test_sandbox
+        .metastore()
+        .soft_delete_documents(SoftDeleteDocumentsRequest {
+            index_uid: Some(test_sandbox.index_uid()),
+            split_doc_ids: vec![SplitDocIds {
+                split_id: mid_a_hit.split_id.clone(),
+                doc_ids: vec![mid_a_hit.doc_id],
+            }],
+        })
+        .await?;
+
+    let count_request = |start_timestamp: Option<i64>| SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: qast_json_helper("level:*", &[]),
+        max_hits: 0,
+        count_hits: CountHits::CountAll as i32,
+        start_timestamp,
+        end_timestamp: start_timestamp.map(|_| base_ts + 10),
+        ..Default::default()
+    };
+    let count = |start_timestamp: Option<i64>| {
+        single_node_search(
+            count_request(start_timestamp),
+            test_sandbox.metastore(),
+            test_sandbox.storage_resolver(),
+        )
+    };
+
+    // The bounds cover all the splits: each leaf drops them and counts from the split metadata.
+    let response = count(Some(base_ts - 3_000_000)).await?;
+    assert_eq!(response.num_hits, 5);
+    let outcomes = response.splits_by_outcome.unwrap();
+    assert_eq!(outcomes.processed_from_metadata, 3);
+    assert_eq!(outcomes.processed, 0);
+
+    // The bounds exclude the "old" split, and cut the "mid" split in the middle. Only the "mid"
+    // split is opened, to run the timestamp range: its first document is out of the bounds.
+    let response = count(Some(base_ts - 999_999)).await?;
+    assert_eq!(response.num_hits, 3);
+    let outcomes = response.splits_by_outcome.unwrap();
+    assert_eq!(outcomes.processed_from_metadata, 1);
+    assert_eq!(outcomes.processed, 1);
+
+    // With a `search_after`, the leaf wraps the rewritten query in a cache node.
+    let mut search_after_request = count_request(None);
+    search_after_request.search_after = Some(mid_a_hit);
+    let leaf_response = leaf_search_all_splits(&test_sandbox, search_after_request).await;
+    assert_eq!(leaf_response.num_hits, 5);
+    let outcomes = leaf_response.splits_by_outcome.unwrap();
+    assert_eq!(outcomes.processed_from_metadata, 3);
+    assert_eq!(outcomes.processed, 0);
 
     test_sandbox.assert_quit().await;
     Ok(())
