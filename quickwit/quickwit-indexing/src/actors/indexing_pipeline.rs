@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use quickwit_actors::{
-    Actor, ActorContext, ActorExitStatus, ActorHandle, HEARTBEAT, Handler, Health, Mailbox,
-    QueueCapacity, Supervisable,
+    Actor, ActorContext, ActorExitStatus, ActorHandle, HEARTBEAT, Handler, Health, LongHoldTracker,
+    Mailbox, QueueCapacity, Supervisable,
 };
 use quickwit_common::KillSwitch;
 use quickwit_common::metrics::OwnedGaugeGuard;
@@ -34,7 +34,7 @@ use quickwit_proto::metastore::{MetastoreError, MetastoreServiceClient};
 use quickwit_proto::types::ShardId;
 use quickwit_storage::{Storage, StorageResolver};
 use tokio::sync::Semaphore;
-use tracing::{debug, error, info, instrument};
+use tracing::{debug, error, info, instrument, warn};
 
 use super::MergePlanner;
 use crate::SplitsUpdateMailbox;
@@ -121,6 +121,9 @@ pub struct IndexingPipeline {
     // requiring a respawn of the pipeline.
     // We keep the list of shards here however, to reassign them after a respawn.
     shard_ids: BTreeSet<ShardId>,
+    // Reports actors that stay in a single handler for a long time. It outlives the pipeline
+    // generations, so that the holds of actors that terminated are reported as ended.
+    long_hold_tracker: LongHoldTracker,
     _indexing_pipelines_gauge_guard: OwnedGaugeGuard,
 }
 
@@ -173,6 +176,7 @@ impl IndexingPipeline {
                 ..Default::default()
             },
             shard_ids: Default::default(),
+            long_hold_tracker: LongHoldTracker::default(),
             _indexing_pipelines_gauge_guard: indexing_pipelines_gauge_guard,
         }
     }
@@ -192,6 +196,38 @@ impl IndexingPipeline {
             supervisables
         } else {
             Vec::new()
+        }
+    }
+
+    /// Logs the oldest hold among the pipeline actors that stay in a single handler for a long
+    /// time.
+    ///
+    /// The health check considers an actor in a protected zone healthy no matter how long it
+    /// stays there. This makes those long holds visible, along with the source location of
+    /// the protected zone the actor is parked in. It only logs: it never kills anything.
+    fn report_long_holds(&mut self) {
+        let mut long_hold_tracker = std::mem::take(&mut self.long_hold_tracker);
+        let long_hold_opt = long_hold_tracker.check(&self.supervisables());
+        self.long_hold_tracker = long_hold_tracker;
+
+        let pipeline_id = &self.params.pipeline_id;
+        if let Some(long_hold) = long_hold_opt {
+            let protected_zone = match long_hold.protected_zone_location {
+                Some(location) => location.to_string(),
+                None => "none".to_string(),
+            };
+            warn!(
+                index_uid=%pipeline_id.index_uid,
+                source_id=%pipeline_id.source_id,
+                pipeline_uid=%pipeline_id.pipeline_uid,
+                actor=%long_hold.actor_name,
+                message=%long_hold.message,
+                held_for_secs=long_hold.held_for.as_secs(),
+                protected_zone=%protected_zone,
+                num_holding_actors=long_hold.num_holding_actors,
+                ended=long_hold.ended,
+                "actor-long-hold"
+            );
         }
     }
 
@@ -508,6 +544,7 @@ impl Handler<SuperviseLoop> for IndexingPipeline {
         ctx: &ActorContext<Self>,
     ) -> Result<(), ActorExitStatus> {
         self.perform_observe(ctx);
+        self.report_long_holds();
         self.perform_health_check(ctx).await?;
         ctx.schedule_self_msg(SUPERVISE_INTERVAL, supervise_loop_token);
         Ok(())

@@ -268,6 +268,7 @@ struct ActorExecutionEnv<A: Actor> {
 
 impl<A: Actor> ActorExecutionEnv<A> {
     async fn initialize(&mut self) -> Result<(), ActorExitStatus> {
+        let _handler_guard = self.ctx.enter_handler("initialize");
         self.actor.get_mut().initialize(&self.ctx).await
     }
 
@@ -284,6 +285,7 @@ impl<A: Actor> ActorExecutionEnv<A> {
         mut envelope: Envelope<A>,
     ) -> Result<(), (ActorExitStatus, ActorExitPhase)> {
         self.yield_and_check_if_killed().await?;
+        let _handler_guard = self.ctx.enter_handler(envelope.message_type_name());
         envelope
             .handle_message(self.actor.get_mut(), &self.ctx)
             .await
@@ -330,11 +332,13 @@ impl<A: Actor> ActorExecutionEnv<A> {
                     break;
                 }
             }
+            let handler_guard = self.ctx.enter_handler("on_drained_messages");
             self.actor
                 .get_mut()
                 .on_drained_messages(&self.ctx)
                 .await
                 .map_err(|exit_status| (exit_status, ActorExitPhase::OnDrainedMessaged))?;
+            drop(handler_guard);
         }
         if self.ctx.mailbox().is_last_mailbox() {
             // We double check here that the mailbox does not contain any messages,

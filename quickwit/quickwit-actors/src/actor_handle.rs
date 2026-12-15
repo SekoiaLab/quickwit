@@ -19,6 +19,7 @@ use serde::Serialize;
 use tokio::sync::{oneshot, watch};
 use tracing::error;
 
+use crate::actor_context::ActorActivity;
 use crate::actor_state::ActorState;
 use crate::command::Observe;
 use crate::mailbox::Priority;
@@ -65,6 +66,9 @@ pub trait Supervisable {
     fn check_health(&self, check_for_progress: bool) -> Health;
 
     fn state(&self) -> ActorState;
+
+    /// Returns what the actor is busy with, or `None` if it is not executing a handler.
+    fn activity(&self) -> Option<ActorActivity>;
 }
 
 impl<A: Actor> Supervisable for ActorHandle<A> {
@@ -74,6 +78,10 @@ impl<A: Actor> Supervisable for ActorHandle<A> {
 
     fn state(&self) -> ActorState {
         self.actor_context.state()
+    }
+
+    fn activity(&self) -> Option<ActorActivity> {
+        self.actor_context.activity()
     }
 
     /// Harvests the health of the actor by checking its state (see [`ActorState`]) and,

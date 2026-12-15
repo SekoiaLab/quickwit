@@ -14,6 +14,7 @@
 
 #![deny(clippy::disallowed_methods)]
 
+mod atomic_static_ref;
 mod coolid;
 
 #[cfg(feature = "jemalloc-profiled")]
@@ -58,6 +59,7 @@ use std::future::Future;
 use std::ops::{Range, RangeInclusive};
 use std::str::FromStr;
 
+pub use atomic_static_ref::AtomicStaticRef;
 pub use coolid::new_coolid;
 pub use cpus::num_cpus;
 pub use kill_switch::KillSwitch;

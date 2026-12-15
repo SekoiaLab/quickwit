@@ -770,3 +770,129 @@ async fn test_get_or_spawn() {
     assert_eq!(id1, id2);
     universe.assert_quit().await;
 }
+
+// An actor whose handler parks in a protected zone until released.
+#[derive(Default)]
+struct ParkingActor {
+    protected_zone_line: u32,
+}
+
+#[derive(Debug)]
+struct ParkUntil(tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+
+impl Actor for ParkingActor {
+    type ObservableState = ();
+
+    fn observable_state(&self) {}
+}
+
+#[async_trait]
+impl Handler<ParkUntil> for ParkingActor {
+    type Reply = u32;
+
+    async fn handle(
+        &mut self,
+        park_until: ParkUntil,
+        ctx: &ActorContext<Self>,
+    ) -> Result<u32, ActorExitStatus> {
+        let release_rx = park_until.0.lock().await.take().unwrap();
+        self.protected_zone_line = line!() + 1;
+        let _ = ctx.protect_future(release_rx).await;
+        Ok(self.protected_zone_line)
+    }
+}
+
+#[tokio::test]
+async fn test_actor_activity_reports_handler_and_protected_zone() {
+    let universe = Universe::with_accelerated_time();
+    let (mailbox, handle) = universe.spawn_builder().spawn(ParkingActor::default());
+    assert!(handle.activity().is_none());
+
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let reply_rx = mailbox
+        .send_message(ParkUntil(tokio::sync::Mutex::new(Some(release_rx))))
+        .await
+        .unwrap();
+    let activity = loop {
+        if let Some(activity) = handle.activity()
+            && activity.protected_zone_location.is_some()
+        {
+            break activity;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(activity.handler.message.ends_with("::ParkUntil"));
+    let location = activity.protected_zone_location.unwrap();
+    assert_eq!(location.file(), file!());
+
+    release_tx.send(()).unwrap();
+    let protected_zone_line = reply_rx.await.unwrap();
+    assert_eq!(location.line(), protected_zone_line);
+    handle.process_pending_and_observe().await;
+    assert!(handle.activity().is_none());
+    universe.assert_quit().await;
+}
+
+// An actor that sends a message to a mailbox that is never drained.
+struct BackpressuredSender {
+    sink_mailbox: Mailbox<PingReceiverActor>,
+}
+
+#[derive(Debug)]
+struct SendToSink;
+
+impl Actor for BackpressuredSender {
+    type ObservableState = ();
+
+    fn observable_state(&self) {}
+}
+
+#[async_trait]
+impl Handler<SendToSink> for BackpressuredSender {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        _send_to_sink: SendToSink,
+        ctx: &ActorContext<Self>,
+    ) -> Result<(), ActorExitStatus> {
+        let _ = ctx.send_message(&self.sink_mailbox, Ping).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_actor_activity_reports_backpressured_send_call_site() {
+    let universe = Universe::with_accelerated_time();
+    let (sink_mailbox, sink_inbox) =
+        universe.create_mailbox::<PingReceiverActor>("sink", crate::QueueCapacity::Bounded(0));
+    let (mailbox, handle) = universe
+        .spawn_builder()
+        .spawn(BackpressuredSender { sink_mailbox });
+    mailbox.send_message(SendToSink).await.unwrap();
+
+    let activity = loop {
+        if let Some(activity) = handle.activity()
+            && activity.protected_zone_location.is_some()
+        {
+            break activity;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(activity.handler.message.ends_with("::SendToSink"));
+    let location = activity.protected_zone_location.unwrap();
+    // The protected zone points at the `send_message` call in the handler, not inside
+    // `ActorContext::send_message`.
+    assert_eq!(location.file(), file!());
+    let send_line = include_str!("tests.rs")
+        .lines()
+        .position(|line| line.contains("ctx.send_message(&self.sink_mailbox, Ping)"))
+        .unwrap() as u32
+        + 1;
+    assert_eq!(location.line(), send_line);
+
+    drop(sink_inbox);
+    handle.process_pending_and_observe().await;
+    assert!(handle.activity().is_none());
+    universe.assert_quit().await;
+}
