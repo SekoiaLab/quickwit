@@ -223,7 +223,8 @@ impl IndexingPipeline {
                 source_id=%pipeline_id.source_id,
                 pipeline_uid=%pipeline_id.pipeline_uid,
                 actor=%long_hold.actor_name,
-                message=%long_hold.message,
+                // Not `message`: tracing already records the event name below under that key.
+                message_type=%long_hold.message,
                 held_for_secs=long_hold.held_for.as_secs(),
                 protected_zone=%protected_zone,
                 num_holding_actors=long_hold.num_holding_actors,
