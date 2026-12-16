@@ -293,4 +293,140 @@ mod tests {
                 .unwrap();
         }
     }
+
+    /// Version of the migration that creates the `source_checkpoints` table.
+    const SOURCE_CHECKPOINTS_MIGRATION_VERSION: i64 = 2;
+
+    async fn stored_checkpoints(
+        pool: &TrackedPool<Postgres>,
+        index_uid: &str,
+    ) -> Vec<(String, String, String)> {
+        sqlx::query_as(
+            "SELECT source_id, partition_id, position FROM source_checkpoints WHERE index_uid = \
+             $1 ORDER BY source_id, partition_id",
+        )
+        .bind(index_uid)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[serial_test::file_serial]
+    async fn test_source_checkpoints_migration_backfills_existing_checkpoints() {
+        use quickwit_common::rand::append_random_suffix;
+        use quickwit_proto::types::Position;
+
+        use crate::IndexMetadata;
+        use crate::checkpoint::{IndexCheckpointDelta, PartitionId, SourceCheckpointDelta};
+
+        dotenvy::dotenv().ok();
+        let uri: Uri = std::env::var("QW_TEST_DATABASE_URL")
+            .expect("environment variable `QW_TEST_DATABASE_URL` should be set")
+            .parse()
+            .expect("environment variable `QW_TEST_DATABASE_URL` should be a valid URI");
+        let connection_pool =
+            establish_connection(&uri, 1, 5, Duration::from_secs(2), None, None, false)
+                .await
+                .unwrap();
+        run_migrations(&connection_pool, false, false)
+            .await
+            .unwrap();
+        run_fork_migrations(&connection_pool, false, false)
+            .await
+            .unwrap();
+
+        let migrations = get_migrations();
+        let find_migration = |is_up_migration: bool| {
+            migrations
+                .iter()
+                .find(|migration| {
+                    migration.version == SOURCE_CHECKPOINTS_MIGRATION_VERSION
+                        && migration.migration_type.is_up_migration() == is_up_migration
+                })
+                .unwrap()
+        };
+
+        // Revert the migration, so that the index below is written as a metastore that
+        // predates it would: without the triggers.
+        {
+            let mut tx = connection_pool.begin().await.unwrap();
+            let conn = tx.acquire().await.unwrap();
+            set_schema_to_fork_migrations_temporarily(&mut *conn)
+                .await
+                .unwrap();
+            conn.revert(find_migration(false)).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let index_id = append_random_suffix("test-source-checkpoints-backfill");
+        let mut index_metadata =
+            IndexMetadata::for_test(&index_id, &format!("ram:///indexes/{index_id}"));
+        let source_delta = SourceCheckpointDelta::from_partition_delta(
+            PartitionId::from("0"),
+            Position::Beginning,
+            Position::offset(42u64),
+        )
+        .unwrap();
+        index_metadata
+            .checkpoint
+            .try_apply_delta(IndexCheckpointDelta {
+                source_id: "test-source".to_string(),
+                source_delta,
+            })
+            .unwrap();
+        let index_uid = index_metadata.index_uid.to_string();
+        sqlx::query(
+            "INSERT INTO indexes (index_uid, index_id, index_metadata_json) VALUES ($1, $2, $3)",
+        )
+        .bind(&index_uid)
+        .bind(&index_id)
+        .bind(serde_json::to_string(&index_metadata).unwrap())
+        .execute(&connection_pool)
+        .await
+        .unwrap();
+
+        {
+            let mut tx = connection_pool.begin().await.unwrap();
+            let conn = tx.acquire().await.unwrap();
+            set_schema_to_fork_migrations_temporarily(&mut *conn)
+                .await
+                .unwrap();
+            conn.apply(find_migration(true)).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let expected_checkpoints = vec![(
+            "test-source".to_string(),
+            "0".to_string(),
+            "00000000000000000042".to_string(),
+        )];
+        assert_eq!(
+            stored_checkpoints(&connection_pool, &index_uid).await,
+            expected_checkpoints
+        );
+
+        // Metadata without a checkpoint field leaves the rows untouched.
+        sqlx::query(
+            "UPDATE indexes SET index_metadata_json = (index_metadata_json::JSONB - \
+             'checkpoint')::TEXT WHERE index_uid = $1",
+        )
+        .bind(&index_uid)
+        .execute(&connection_pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stored_checkpoints(&connection_pool, &index_uid).await,
+            expected_checkpoints
+        );
+
+        sqlx::query("DELETE FROM indexes WHERE index_uid = $1")
+            .bind(&index_uid)
+            .execute(&connection_pool)
+            .await
+            .unwrap();
+        assert!(
+            stored_checkpoints(&connection_pool, &index_uid)
+                .await
+                .is_empty()
+        );
+    }
 }

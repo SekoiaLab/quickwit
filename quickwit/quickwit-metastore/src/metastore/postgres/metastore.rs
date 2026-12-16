@@ -2323,6 +2323,180 @@ mod tests {
         crate::tests::cleanup_index(&mut metastore, index_uid).await;
     }
 
+    #[tokio::test]
+    #[serial_test::file_serial]
+    async fn test_source_checkpoints_follow_index_metadata() {
+        use std::num::NonZeroUsize;
+
+        use quickwit_common::rand::append_random_suffix;
+        use quickwit_config::{IndexConfig, SourceConfig, SourceInputFormat, SourceParams};
+        use quickwit_proto::metastore::{
+            AddSourceRequest, DeleteIndexRequest, ResetSourceCheckpointRequest,
+        };
+        use quickwit_proto::types::Position;
+        use sqlx::types::time::PrimitiveDateTime;
+
+        use crate::checkpoint::{IndexCheckpointDelta, PartitionId, SourceCheckpointDelta};
+        use crate::{
+            AddSourceRequestExt, CreateIndexRequestExt, SplitMetadata, StageSplitsRequestExt,
+        };
+
+        type StoredCheckpoint = (String, String, String, PrimitiveDateTime);
+
+        async fn stored_checkpoints(
+            metastore: &PostgresqlMetastore,
+            index_uid: &IndexUid,
+        ) -> Vec<StoredCheckpoint> {
+            sqlx::query_as(
+                "SELECT source_id, partition_id, position, update_timestamp FROM \
+                 source_checkpoints WHERE index_uid = $1 ORDER BY source_id, partition_id",
+            )
+            .bind(index_uid.to_string())
+            .fetch_all(&metastore.connection_pool)
+            .await
+            .unwrap()
+        }
+
+        async fn publish_split(
+            metastore: &mut PostgresqlMetastore,
+            index_uid: &IndexUid,
+            split_id: &str,
+            checkpoint_delta: IndexCheckpointDelta,
+        ) {
+            let split_metadata = SplitMetadata {
+                split_id: split_id.to_string(),
+                index_uid: index_uid.clone(),
+                ..Default::default()
+            };
+            let stage_splits_request =
+                StageSplitsRequest::try_from_split_metadata(index_uid.clone(), &split_metadata)
+                    .unwrap();
+            metastore.stage_splits(stage_splits_request).await.unwrap();
+            let publish_splits_request = PublishSplitsRequest {
+                index_uid: Some(index_uid.clone()),
+                staged_split_ids: vec![split_id.to_string()],
+                index_checkpoint_delta_json_opt: Some(
+                    serde_json::to_string(&checkpoint_delta).unwrap(),
+                ),
+                ..Default::default()
+            };
+            metastore
+                .publish_splits(publish_splits_request)
+                .await
+                .unwrap();
+        }
+
+        fn checkpoint_delta(
+            source_id: &str,
+            partition_deltas: &[(&str, Position, Position)],
+        ) -> IndexCheckpointDelta {
+            let mut source_delta = SourceCheckpointDelta::default();
+            for (partition_id, from_position, to_position) in partition_deltas {
+                source_delta
+                    .record_partition_delta(
+                        PartitionId::from(*partition_id),
+                        from_position.clone(),
+                        to_position.clone(),
+                    )
+                    .unwrap();
+            }
+            IndexCheckpointDelta {
+                source_id: source_id.to_string(),
+                source_delta,
+            }
+        }
+
+        let mut metastore = PostgresqlMetastore::default_for_test().await;
+        let index_id = append_random_suffix("test-source-checkpoints");
+        let index_config = IndexConfig::for_test(&index_id, &format!("ram:///indexes/{index_id}"));
+        let create_index_request =
+            CreateIndexRequest::try_from_index_config(&index_config).unwrap();
+        let index_uid: IndexUid = metastore
+            .create_index(create_index_request)
+            .await
+            .unwrap()
+            .index_uid
+            .unwrap();
+        let source_id = "test-source";
+        let source_config = SourceConfig {
+            source_id: source_id.to_string(),
+            num_pipelines: NonZeroUsize::MIN,
+            enabled: true,
+            source_params: SourceParams::void(),
+            transform_config: None,
+            input_format: SourceInputFormat::Json,
+        };
+        metastore
+            .add_source(
+                AddSourceRequest::try_from_source_config(index_uid.clone(), &source_config)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // A source without any partition yet has no rows.
+        assert!(stored_checkpoints(&metastore, &index_uid).await.is_empty());
+
+        let delta = checkpoint_delta(
+            source_id,
+            &[
+                ("0", Position::Beginning, Position::offset(10u64)),
+                ("1", Position::Beginning, Position::offset(20u64)),
+            ],
+        );
+        publish_split(&mut metastore, &index_uid, "split-1", delta).await;
+        let checkpoints = stored_checkpoints(&metastore, &index_uid).await;
+        let positions: Vec<(&str, &str, &str)> = checkpoints
+            .iter()
+            .map(|(source_id, partition_id, position, _)| {
+                (source_id.as_str(), partition_id.as_str(), position.as_str())
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            [
+                (source_id, "0", "00000000000000000010"),
+                (source_id, "1", "00000000000000000020"),
+            ]
+        );
+        let partition_1_timestamp = checkpoints[1].3;
+
+        // Only the partition that moved is updated.
+        let delta = checkpoint_delta(
+            source_id,
+            &[("0", Position::offset(10u64), Position::offset(30u64))],
+        );
+        publish_split(&mut metastore, &index_uid, "split-2", delta).await;
+        let checkpoints = stored_checkpoints(&metastore, &index_uid).await;
+        assert_eq!(checkpoints[0].2, "00000000000000000030");
+        assert_eq!(checkpoints[1].2, "00000000000000000020");
+        assert_eq!(checkpoints[1].3, partition_1_timestamp);
+
+        // Resetting the source deletes its rows.
+        metastore
+            .reset_source_checkpoint(ResetSourceCheckpointRequest {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(stored_checkpoints(&metastore, &index_uid).await.is_empty());
+
+        // Deleting the index deletes its rows.
+        let delta = checkpoint_delta(
+            source_id,
+            &[("0", Position::Beginning, Position::offset(5u64))],
+        );
+        publish_split(&mut metastore, &index_uid, "split-3", delta).await;
+        assert_eq!(stored_checkpoints(&metastore, &index_uid).await.len(), 1);
+        metastore
+            .delete_index(DeleteIndexRequest {
+                index_uid: Some(index_uid.clone()),
+            })
+            .await
+            .unwrap();
+        assert!(stored_checkpoints(&metastore, &index_uid).await.is_empty());
+    }
+
     #[test]
     fn test_single_sql_query_builder() {
         let mut select_statement = Query::select();
