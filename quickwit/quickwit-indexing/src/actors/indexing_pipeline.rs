@@ -204,7 +204,9 @@ impl IndexingPipeline {
     ///
     /// The health check considers an actor in a protected zone healthy no matter how long it
     /// stays there. This makes those long holds visible, along with the source location of
-    /// the protected zone the actor is parked in. It only logs: it never kills anything.
+    /// the protected zone the actor is parked in. An actor that executes no handler but leaves
+    /// the observe message of `perform_observe` pending is reported too (`OBSERVE_PENDING`).
+    /// It only logs: it never kills anything.
     fn report_long_holds(&mut self) {
         let mut long_hold_tracker = std::mem::take(&mut self.long_hold_tracker);
         let long_hold_opt = long_hold_tracker.check(&self.supervisables());
@@ -296,6 +298,13 @@ impl IndexingPipeline {
         handles.indexer.refresh_observe();
         handles.uploader.refresh_observe();
         handles.publisher.refresh_observe();
+        // The state of these actors is not used below. They are observed so that an observe
+        // message that stays pending reveals an actor that no longer runs its message loop (see
+        // `report_long_holds`).
+        handles.source_handle.refresh_observe();
+        handles.index_serializer.refresh_observe();
+        handles.packager.refresh_observe();
+        handles.sequencer.refresh_observe();
         self.statistics = self
             .previous_generations_statistics
             .clone()

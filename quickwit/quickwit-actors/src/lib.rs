@@ -59,7 +59,7 @@ use thiserror::Error;
 use tracing::{info, warn};
 pub use universe::Universe;
 
-pub use self::actor_context::{ActorActivity, ActorContext, HandlerInFlight};
+pub use self::actor_context::{ActorActivity, ActorContext, HandlerInFlight, OBSERVE_PENDING};
 pub use self::actor_state::ActorState;
 pub use self::channel_with_priority::{QueueCapacity, RecvError, SendError, TrySendError};
 pub use self::long_hold::{

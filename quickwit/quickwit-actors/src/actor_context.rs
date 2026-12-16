@@ -17,12 +17,12 @@ use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
 use std::panic::Location;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quickwit_common::metrics::IntCounter;
-use quickwit_common::{KillSwitch, Progress, ProtectedZoneGuard};
+use quickwit_common::{AtomicInstant, KillSwitch, Progress, ProtectedZoneGuard};
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, error};
 
@@ -64,8 +64,8 @@ pub struct ActorContextInner<A: Actor> {
     actor_state: AtomicState,
     backpressure_micros_counter_opt: Option<IntCounter>,
     observable_state_tx: watch::Sender<A::ObservableState>,
-    // Boolean marking the presence of an observe message in the actor's high priority queue.
-    observe_enqueued: AtomicBool,
+    // When the observe message currently in the actor's high priority queue was enqueued, if any.
+    observe_enqueued_at: AtomicInstant,
     // The handler the actor is currently executing, if any.
     handler_in_flight: Mutex<Option<HandlerInFlight>>,
 }
@@ -78,6 +78,10 @@ pub struct HandlerInFlight {
     pub message: &'static str,
     pub started_at: Instant,
 }
+
+/// The pseudo message reported by [`ActorContext::activity`] for an actor that executes no
+/// handler but has not handled the `Observe` message enqueued by its supervisor.
+pub const OBSERVE_PENDING: &str = "observe-pending";
 
 /// Snapshot of what an actor is busy with, used to report actors that hold on to a
 /// single handler for a long time.
@@ -117,7 +121,7 @@ impl<A: Actor> ActorContext<A> {
                 actor_state: AtomicState::default(),
                 observable_state_tx,
                 backpressure_micros_counter_opt,
-                observe_enqueued: AtomicBool::new(false),
+                observe_enqueued_at: AtomicInstant::default(),
                 handler_in_flight: Mutex::new(None),
             }
             .into(),
@@ -205,12 +209,27 @@ impl<A: Actor> ActorContext<A> {
         }
     }
 
-    /// Returns what the actor is busy with, or `None` if it is not executing a handler.
+    /// Returns what the actor is busy with: the handler it is executing or, if it is executing
+    /// none, the pending `Observe` message it has not handled yet (see [`OBSERVE_PENDING`]).
+    ///
+    /// A healthy actor handles an `Observe` message within milliseconds, even when paused. An
+    /// `Observe` that stays pending means the actor is not running its message loop, for instance
+    /// because its task is never woken up or never polled.
     pub fn activity(&self) -> Option<ActorActivity> {
-        let handler = (*self
+        let handler_in_flight_opt = *self
             .handler_in_flight
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()))?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let handler = match handler_in_flight_opt {
+            Some(handler) => handler,
+            None => {
+                let observe_enqueued_at = self.observe_enqueued_at.load(Ordering::Relaxed)?;
+                HandlerInFlight {
+                    message: OBSERVE_PENDING,
+                    started_at: observe_enqueued_at,
+                }
+            }
+        };
         Some(ActorActivity {
             handler,
             protected_zone_location: self.progress.protected_zone_location(),
@@ -265,13 +284,17 @@ impl<A: Actor> ActorContext<A> {
     /// This method is used to make sure we do not have Observe messages
     /// stacking up in the observe queue.
     pub(crate) fn set_observe_enqueued_and_return_previous(&self) -> bool {
-        self.observe_enqueued.swap(true, Ordering::Relaxed)
+        self.observe_enqueued_at
+            .set_if_none(Instant::now(), Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
     }
 
     /// Updates the observable state of the actor.
     pub fn observe(&self, actor: &mut A) -> A::ObservableState {
         let obs_state = actor.observable_state();
-        self.inner.observe_enqueued.store(false, Ordering::Relaxed);
+        self.inner
+            .observe_enqueued_at
+            .store(None, Ordering::Relaxed);
         let _ = self.observable_state_tx.send(obs_state.clone());
         obs_state
     }

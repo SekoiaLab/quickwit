@@ -896,3 +896,38 @@ async fn test_actor_activity_reports_backpressured_send_call_site() {
     assert!(handle.activity().is_none());
     universe.assert_quit().await;
 }
+
+#[tokio::test]
+async fn test_actor_activity_reports_pending_observe() {
+    let universe = Universe::with_accelerated_time();
+    // The inbox is never read: this context stands for an actor whose message loop does not run.
+    let (mailbox, _inbox) = universe.create_test_mailbox::<PingReceiverActor>();
+    let (observable_state_tx, _observable_state_rx) = tokio::sync::watch::channel(0);
+    let ctx = ActorContext::for_test(&universe, mailbox, observable_state_tx);
+    assert!(ctx.activity().is_none());
+
+    let before_enqueue = std::time::Instant::now();
+    assert!(!ctx.set_observe_enqueued_and_return_previous());
+    let after_enqueue = std::time::Instant::now();
+    // A second observe is not enqueued, and does not move the start of the pending observe.
+    assert!(ctx.set_observe_enqueued_and_return_previous());
+
+    let activity = ctx.activity().unwrap();
+    assert_eq!(activity.handler.message, crate::OBSERVE_PENDING);
+    assert!(activity.handler.started_at >= before_enqueue);
+    assert!(activity.handler.started_at <= after_enqueue);
+
+    ctx.observe(&mut PingReceiverActor::default());
+    assert!(ctx.activity().is_none());
+    universe.assert_quit().await;
+}
+
+#[tokio::test]
+async fn test_actor_activity_clears_handled_observe() {
+    let universe = Universe::with_accelerated_time();
+    let (_mailbox, handle) = universe.spawn_builder().spawn(PingReceiverActor::default());
+    handle.refresh_observe();
+    handle.process_pending_and_observe().await;
+    assert!(handle.activity().is_none());
+    universe.assert_quit().await;
+}

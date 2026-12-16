@@ -20,6 +20,10 @@
 //! reports it, with the source location of the protected zone the actor is parked in, so that
 //! the supervisor can log it.
 //!
+//! An actor that executes no handler but does not handle the `Observe` message of its supervisor
+//! either is reported as holding since that message was enqueued (see
+//! [`crate::OBSERVE_PENDING`]): it no longer runs its message loop.
+//!
 //! Only the oldest hold of the supervised actors is reported. When an actor freezes, the actors
 //! upstream of it only start holding once their downstream mailbox is full, so the oldest hold
 //! is the root of the chain.
@@ -31,7 +35,7 @@ use crate::Supervisable;
 use crate::actor_context::ActorActivity;
 
 /// How long an actor must stay in a single handler before it is reported.
-pub const LONG_HOLD_THRESHOLD: Duration = Duration::from_secs(60);
+pub const LONG_HOLD_THRESHOLD: Duration = Duration::from_secs(120);
 
 /// How often an ongoing long hold is reported again.
 pub const LONG_HOLD_REPEAT_INTERVAL: Duration = Duration::from_secs(600);
