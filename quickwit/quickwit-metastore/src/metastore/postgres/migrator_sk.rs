@@ -394,11 +394,65 @@ mod tests {
             conn.apply(find_migration(true)).await.unwrap();
             tx.commit().await.unwrap();
         }
-        let expected_checkpoints = vec![(
-            "test-source".to_string(),
-            "0".to_string(),
-            "00000000000000000042".to_string(),
-        )];
+        let row = |partition_id: &str, offset: u64| {
+            (
+                "test-source".to_string(),
+                partition_id.to_string(),
+                Position::offset(offset).to_string(),
+            )
+        };
+        assert_eq!(
+            stored_checkpoints(&connection_pool, &index_uid).await,
+            [row("0", 42)]
+        );
+
+        // The triggers keep the rows in sync with metadata written as a metastore that predates
+        // the table does: in the JSON only.
+        async fn write_index_metadata(
+            pool: &TrackedPool<Postgres>,
+            index_metadata: &IndexMetadata,
+        ) {
+            sqlx::query("UPDATE indexes SET index_metadata_json = $1 WHERE index_uid = $2")
+                .bind(serde_json::to_string(index_metadata).unwrap())
+                .bind(index_metadata.index_uid.to_string())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        let partition_delta =
+            |partition_id: &str, from_position: Position, to_position| IndexCheckpointDelta {
+                source_id: "test-source".to_string(),
+                source_delta: SourceCheckpointDelta::from_partition_delta(
+                    PartitionId::from(partition_id),
+                    from_position,
+                    to_position,
+                )
+                .unwrap(),
+            };
+        for delta in [
+            partition_delta("0", Position::offset(42u64), Position::offset(50u64)),
+            partition_delta("1", Position::Beginning, Position::offset(7u64)),
+        ] {
+            index_metadata.checkpoint.try_apply_delta(delta).unwrap();
+        }
+        write_index_metadata(&connection_pool, &index_metadata).await;
+        assert_eq!(
+            stored_checkpoints(&connection_pool, &index_uid).await,
+            [row("0", 50), row("1", 7)]
+        );
+
+        // Partitions that are gone from the checkpoint are deleted.
+        index_metadata.checkpoint.reset_source("test-source");
+        index_metadata
+            .checkpoint
+            .try_apply_delta(partition_delta(
+                "1",
+                Position::Beginning,
+                Position::offset(7u64),
+            ))
+            .unwrap();
+        write_index_metadata(&connection_pool, &index_metadata).await;
+        let expected_checkpoints = vec![row("1", 7)];
         assert_eq!(
             stored_checkpoints(&connection_pool, &index_uid).await,
             expected_checkpoints

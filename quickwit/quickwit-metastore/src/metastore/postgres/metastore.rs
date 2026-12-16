@@ -62,6 +62,7 @@ use super::error::convert_sqlx_err;
 use super::migrator::run_migrations;
 use super::model::{PgDeleteTask, PgIndex, PgIndexTemplate, PgShard, PgSplit, Splits};
 use super::pool::TrackedPool;
+use super::source_checkpoints::{load_source_checkpoints, sync_source_checkpoints};
 use super::split_stream::SplitStream;
 use super::utils::{append_query_filters_and_order_by, establish_connection};
 use super::{
@@ -199,14 +200,16 @@ async fn index_metadata(
     index_id: &str,
     lock: bool,
 ) -> MetastoreResult<IndexMetadata> {
-    index_opt(tx.as_mut(), index_id, lock)
+    let mut index_metadata = index_opt(tx.as_mut(), index_id, lock)
         .await?
         .ok_or_else(|| {
             MetastoreError::NotFound(EntityKind::Index {
                 index_id: index_id.to_string(),
             })
         })?
-        .index_metadata()
+        .index_metadata()?;
+    load_source_checkpoints(tx.as_mut(), std::slice::from_mut(&mut index_metadata)).await?;
+    Ok(index_metadata)
 }
 
 async fn try_apply_delta_v2(
@@ -368,6 +371,7 @@ where
             index_id: index_id.to_string(),
         }));
     }
+    sync_source_checkpoints(tx.as_mut(), &index_uid, &index_metadata.checkpoint).await?;
     Ok(index_metadata)
 }
 
@@ -464,13 +468,18 @@ impl MetastoreService for PostgresqlMetastore {
                 cause: "".to_string(),
             });
         };
-        let index_metadata = pg_index_opt
+        let mut index_metadata = pg_index_opt
             .ok_or(MetastoreError::NotFound(EntityKind::Index {
                 index_id: request
                     .into_index_id()
                     .expect("`index_id` or `index_uid` should be set"),
             }))?
             .index_metadata()?;
+        load_source_checkpoints(
+            &self.connection_pool,
+            std::slice::from_mut(&mut index_metadata),
+        )
+        .await?;
         let response = IndexMetadataResponse::try_from_index_metadata(&index_metadata)?;
         Ok(response)
     }
@@ -511,10 +520,11 @@ impl MetastoreService for PostgresqlMetastore {
             .fetch_all(&self.connection_pool)
             .await?;
 
-        let indexes_metadata: Vec<IndexMetadata> = pg_indexes
+        let mut indexes_metadata: Vec<IndexMetadata> = pg_indexes
             .iter()
             .map(|pg_index| pg_index.index_metadata())
             .collect::<MetastoreResult<_>>()?;
+        load_source_checkpoints(&self.connection_pool, &mut indexes_metadata).await?;
 
         if pg_indexes.len() + failures.len() < num_subrequests {
             for index_id in index_ids {
@@ -564,10 +574,11 @@ impl MetastoreService for PostgresqlMetastore {
         let pg_indexes = sqlx::query_as::<_, PgIndex>(&sql)
             .fetch_all(&self.connection_pool)
             .await?;
-        let indexes_metadata: Vec<IndexMetadata> = pg_indexes
+        let mut indexes_metadata: Vec<IndexMetadata> = pg_indexes
             .into_iter()
             .map(|pg_index| pg_index.index_metadata())
             .collect::<MetastoreResult<_>>()?;
+        load_source_checkpoints(&self.connection_pool, &mut indexes_metadata).await?;
         let response =
             ListIndexesMetadataResponse::try_from_indexes_metadata(indexes_metadata).await?;
         Ok(response)
@@ -731,6 +742,7 @@ impl MetastoreService for PostgresqlMetastore {
                     index_id: index_uid.index_id,
                 }));
             }
+            let mut index_checkpoint_updated = false;
             if let Some(checkpoint_delta) = checkpoint_delta_opt {
                 let source_id = checkpoint_delta.source_id.clone();
                 let source = index_metadata.sources.get(&source_id).ok_or_else(|| {
@@ -757,7 +769,7 @@ impl MetastoreService for PostgresqlMetastore {
                     )
                     .await?;
                 } else {
-                    index_metadata
+                    index_checkpoint_updated = index_metadata
                         .checkpoint
                         .try_apply_delta(checkpoint_delta)
                         .map_err(|error| {
@@ -872,6 +884,10 @@ impl MetastoreService for PostgresqlMetastore {
                 };
                 let message = "splits are not marked for deletion".to_string();
                 return Err(MetastoreError::FailedPrecondition { entity, message });
+            }
+            if index_checkpoint_updated {
+                sync_source_checkpoints(tx.as_mut(), &index_uid, &index_metadata.checkpoint)
+                    .await?;
             }
             info!(
                 %index_uid,
@@ -1399,8 +1415,8 @@ impl MetastoreService for PostgresqlMetastore {
         };
         // Extracts the source checkpoint directly in Postgres to avoid transferring
         // the whole index metadata. This relies on the serialized `IndexMetadata` layout:
-        // `sources` is an array of source configs and `checkpoint` maps source IDs to their
-        // checkpoint.
+        // `sources` is an array of source configs. The positions come from the
+        // `source_checkpoints` table.
         let query = format!(
             r#"
             SELECT
@@ -1410,9 +1426,15 @@ impl MetastoreService for PostgresqlMetastore {
                     ),
                     FALSE
                 ),
-                (index_metadata -> 'checkpoint' -> $2::text)::text
+                (
+                    SELECT jsonb_object_agg(partition_id, position)
+                    FROM source_checkpoints
+                    WHERE
+                        source_checkpoints.index_uid = index_metadata.index_uid
+                        AND source_checkpoints.source_id = $2::text
+                )::text
             FROM (
-                SELECT index_metadata_json::jsonb AS index_metadata
+                SELECT index_uid, index_metadata_json::jsonb AS index_metadata
                 FROM indexes
                 WHERE {index_filter_column} = $1
             ) AS index_metadata
@@ -2325,7 +2347,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::file_serial]
-    async fn test_source_checkpoints_follow_index_metadata() {
+    async fn test_source_checkpoints_are_read_from_and_written_to_the_table() {
         use std::num::NonZeroUsize;
 
         use quickwit_common::rand::append_random_suffix;
@@ -2406,7 +2428,24 @@ mod tests {
             }
         }
 
+        async fn set_sync_triggers_enabled(metastore: &PostgresqlMetastore, enabled: bool) {
+            let action = if enabled { "ENABLE" } else { "DISABLE" };
+            for trigger in [
+                "sync_source_checkpoints_on_insert",
+                "sync_source_checkpoints_on_update",
+            ] {
+                sqlx::query(&format!("ALTER TABLE indexes {action} TRIGGER {trigger}"))
+                    .execute(&metastore.connection_pool)
+                    .await
+                    .unwrap();
+            }
+        }
+
         let mut metastore = PostgresqlMetastore::default_for_test().await;
+        // The metastore keeps the table in sync by itself: it must not rely on the triggers,
+        // which are dropped once no metastore version needs them.
+        set_sync_triggers_enabled(&metastore, false).await;
+
         let index_id = append_random_suffix("test-source-checkpoints");
         let index_config = IndexConfig::for_test(&index_id, &format!("ram:///indexes/{index_id}"));
         let create_index_request =
@@ -2471,6 +2510,51 @@ mod tests {
         assert_eq!(checkpoints[1].2, "00000000000000000020");
         assert_eq!(checkpoints[1].3, partition_1_timestamp);
 
+        // Reads and checkpoint deltas use the positions of the table.
+        sqlx::query(
+            "UPDATE source_checkpoints SET position = $1 WHERE index_uid = $2 AND partition_id = \
+             '1'",
+        )
+        .bind(Position::offset(50u64).to_string())
+        .bind(index_uid.to_string())
+        .execute(&metastore.connection_pool)
+        .await
+        .unwrap();
+        let index_metadata = metastore
+            .index_metadata(IndexMetadataRequest::for_index_uid(index_uid.clone()))
+            .await
+            .unwrap()
+            .deserialize_index_metadata()
+            .unwrap();
+        let source_checkpoint = index_metadata
+            .checkpoint
+            .source_checkpoint(source_id)
+            .unwrap();
+        assert_eq!(
+            source_checkpoint.position_for_partition(&PartitionId::from("1")),
+            Some(&Position::offset(50u64))
+        );
+        let source_checkpoint = metastore
+            .get_source_checkpoint(GetSourceCheckpointRequest::for_index_uid(
+                index_uid.clone(),
+                source_id.to_string(),
+            ))
+            .await
+            .unwrap()
+            .checkpoint;
+        assert_eq!(
+            source_checkpoint.get("1").map(String::as_str),
+            Some("00000000000000000050")
+        );
+        let delta = checkpoint_delta(
+            source_id,
+            &[("1", Position::offset(50u64), Position::offset(60u64))],
+        );
+        publish_split(&mut metastore, &index_uid, "split-3", delta).await;
+        let checkpoints = stored_checkpoints(&metastore, &index_uid).await;
+        assert_eq!(checkpoints[0].2, "00000000000000000030");
+        assert_eq!(checkpoints[1].2, "00000000000000000060");
+
         // Resetting the source deletes its rows.
         metastore
             .reset_source_checkpoint(ResetSourceCheckpointRequest {
@@ -2486,7 +2570,7 @@ mod tests {
             source_id,
             &[("0", Position::Beginning, Position::offset(5u64))],
         );
-        publish_split(&mut metastore, &index_uid, "split-3", delta).await;
+        publish_split(&mut metastore, &index_uid, "split-4", delta).await;
         assert_eq!(stored_checkpoints(&metastore, &index_uid).await.len(), 1);
         metastore
             .delete_index(DeleteIndexRequest {
@@ -2495,6 +2579,8 @@ mod tests {
             .await
             .unwrap();
         assert!(stored_checkpoints(&metastore, &index_uid).await.is_empty());
+
+        set_sync_triggers_enabled(&metastore, true).await;
     }
 
     #[test]
