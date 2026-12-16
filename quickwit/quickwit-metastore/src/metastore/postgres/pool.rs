@@ -32,6 +32,17 @@ impl TrackedPool<Postgres> {
     pub fn new(inner_pool: Pool<Postgres>) -> Self {
         Self { inner_pool }
     }
+
+    /// Begins a read-only transaction whose queries all see the database as it was when the
+    /// first of them started.
+    pub async fn begin_read_only_snapshot(&self) -> Result<Transaction<'static, Postgres>, Error> {
+        let conn = self.acquire().await?;
+        Transaction::begin(
+            MaybePoolConnection::PoolConnection(conn),
+            Some("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY".into()),
+        )
+        .await
+    }
 }
 
 impl<DB: Database> Clone for TrackedPool<DB> {
