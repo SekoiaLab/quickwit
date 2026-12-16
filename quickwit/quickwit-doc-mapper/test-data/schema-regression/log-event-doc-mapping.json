@@ -1,0 +1,109 @@
+{
+  "doc_mapping_uid": "00000000000000000000000000",
+  "mode": "dynamic",
+  "dynamic_mapping": {
+    "indexed": true,
+    "tokenizer": "raw",
+    "record": "basic",
+    "stored": true,
+    "expand_dots": true,
+    "fast": {
+      "normalizer": "raw"
+    }
+  },
+  "field_mappings": [
+    {
+      "name": "@timestamp",
+      "type": "datetime",
+      "input_formats": ["rfc3339", "unix_timestamp"],
+      "output_format": "rfc3339",
+      "fast_precision": "microseconds",
+      "indexed": true,
+      "stored": true,
+      "fast": true
+    },
+    {
+      "name": "event",
+      "type": "object",
+      "field_mappings": [
+        {
+          "name": "id",
+          "type": "text",
+          "tokenizer": "raw",
+          "record": "basic",
+          "fieldnorms": false,
+          "indexed": true,
+          "stored": true,
+          "fast": {
+            "normalizer": "raw"
+          }
+        },
+        {
+          "name": "created",
+          "type": "datetime",
+          "input_formats": ["rfc3339", "unix_timestamp"],
+          "output_format": "rfc3339",
+          "fast_precision": "microseconds",
+          "indexed": true,
+          "stored": true,
+          "fast": true
+        }
+      ]
+    },
+    {
+      "name": "pipeline",
+      "type": "object",
+      "field_mappings": [
+        {
+          "name": "indexed_at",
+          "type": "datetime",
+          "input_formats": ["rfc3339", "unix_timestamp"],
+          "output_format": "rfc3339",
+          "fast_precision": "microseconds",
+          "indexed": true,
+          "stored": true,
+          "fast": true
+        },
+        {
+          "name": "source",
+          "type": "object",
+          "field_mappings": [
+            {
+              "name": "id",
+              "type": "text",
+              "tokenizer": "raw",
+              "record": "basic",
+              "fieldnorms": false,
+              "indexed": true,
+              "stored": true,
+              "fast": {
+                "normalizer": "raw"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "message",
+      "type": "text",
+      "tokenizer": "default",
+      "record": "position",
+      "fieldnorms": false,
+      "indexed": true,
+      "stored": true,
+      "fast": {
+        "normalizer": "raw"
+      }
+    }
+  ],
+  "timestamp_field": "@timestamp",
+  "secondary_timestamp_field": "event.created",
+  "indexation_time_field": "pipeline.indexed_at",
+  "tag_fields": ["pipeline.source.id"],
+  "max_num_partitions": 200,
+  "index_field_presence": false,
+  "store_document_size": false,
+  "store_source": false,
+  "tokenizers": []
+}

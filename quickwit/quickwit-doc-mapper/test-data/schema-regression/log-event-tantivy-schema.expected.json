@@ -1,0 +1,106 @@
+[
+  {
+    "name": "_field_presence",
+    "type": "u64",
+    "options": {
+      "indexed": true,
+      "fieldnorms": true,
+      "fast": false,
+      "stored": false
+    }
+  },
+  {
+    "name": "_dynamic",
+    "type": "json_object",
+    "options": {
+      "stored": true,
+      "indexing": {
+        "record": "basic",
+        "fieldnorms": true,
+        "tokenizer": "raw"
+      },
+      "fast": {
+        "with_tokenizer": "raw"
+      },
+      "expand_dots_enabled": true
+    }
+  },
+  {
+    "name": "@timestamp",
+    "type": "date",
+    "options": {
+      "indexed": true,
+      "fieldnorms": false,
+      "fast": true,
+      "stored": true,
+      "precision": "microseconds"
+    }
+  },
+  {
+    "name": "event.id",
+    "type": "text",
+    "options": {
+      "indexing": {
+        "record": "basic",
+        "fieldnorms": false,
+        "tokenizer": "raw"
+      },
+      "stored": true,
+      "fast": {
+        "with_tokenizer": "raw"
+      }
+    }
+  },
+  {
+    "name": "event.created",
+    "type": "date",
+    "options": {
+      "indexed": true,
+      "fieldnorms": false,
+      "fast": true,
+      "stored": true,
+      "precision": "microseconds"
+    }
+  },
+  {
+    "name": "pipeline.indexed_at",
+    "type": "date",
+    "options": {
+      "indexed": true,
+      "fieldnorms": false,
+      "fast": true,
+      "stored": true,
+      "precision": "microseconds"
+    }
+  },
+  {
+    "name": "pipeline.source.id",
+    "type": "text",
+    "options": {
+      "indexing": {
+        "record": "basic",
+        "fieldnorms": false,
+        "tokenizer": "raw"
+      },
+      "stored": true,
+      "fast": {
+        "with_tokenizer": "raw"
+      }
+    }
+  },
+  {
+    "name": "message",
+    "type": "text",
+    "options": {
+      "indexing": {
+        "record": "position",
+        "fieldnorms": false,
+        "tokenizer": "default"
+      },
+      "stored": true,
+      "fast": {
+        "with_tokenizer": "raw"
+      }
+    }
+  }
+]
