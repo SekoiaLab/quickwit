@@ -132,10 +132,7 @@ impl Progress {
                 )
                 .is_ok()
             {
-                let previous_location_opt = self
-                    .0
-                    .protected_zone_location
-                    .swap(Some(location), Ordering::Relaxed);
+                let previous_location_opt = self.0.protected_zone_location.swap(Some(location));
                 return ProtectedZoneGuard {
                     inner: self.0.clone(),
                     previous_location_opt,
@@ -149,7 +146,7 @@ impl Progress {
     ///
     /// This is a diagnostic: zones that are exited out of order may report the wrong location.
     pub fn protected_zone_location(&self) -> Option<&'static Location<'static>> {
-        self.0.protected_zone_location.load(Ordering::Relaxed)
+        self.0.protected_zone_location.load()
     }
 
     /// This method mutates the state as follows and returns true if
@@ -182,7 +179,7 @@ impl Drop for ProtectedZoneGuard {
     fn drop(&mut self) {
         self.inner
             .protected_zone_location
-            .swap(self.previous_location_opt, Ordering::Relaxed);
+            .swap(self.previous_location_opt);
         let previous_state: ProgressState = self.inner.state.fetch_sub(1, Ordering::SeqCst).into();
         assert!(matches!(previous_state, ProgressState::ProtectedZone(_)));
     }

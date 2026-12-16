@@ -21,20 +21,21 @@ use std::{fmt, ptr};
 
 /// An atomic `Option<&'static T>`, lock-free.
 ///
-/// Soundness rests on two invariants, both upheld by this type alone:
+/// Soundness rests on three invariants, all upheld by this type alone:
 /// - only `'static` references can be stored, and they are never written through, so every pointer
 ///   read back is valid forever;
-/// - `T: Sync`, so a reference stored by one thread may be used by any other.
+/// - `T: Sync`, so a reference stored by one thread may be used by any other;
+/// - references are published with `Release` and read with `Acquire`, so a thread that reads a
+///   reference also sees the initialization of the value it points to, even if that value was
+///   created at runtime (e.g. with `Box::leak`). This is why the methods take no `Ordering`.
 ///
 /// ```
-/// use std::sync::atomic::Ordering;
-///
 /// use quickwit_common::AtomicStaticRef;
 ///
 /// static VALUE: u8 = 42;
 /// let atomic_ref: AtomicStaticRef<u8> = AtomicStaticRef::default();
-/// atomic_ref.swap(Some(&VALUE), Ordering::Relaxed);
-/// assert_eq!(atomic_ref.load(Ordering::Relaxed), Some(&42));
+/// atomic_ref.swap(Some(&VALUE));
+/// assert_eq!(atomic_ref.load(), Some(&42));
 /// ```
 ///
 /// The `T: Sync` bound is on the struct itself, not only on the `impl`, so that a type like
@@ -57,15 +58,19 @@ impl<T: Sync + 'static> AtomicStaticRef<T> {
         }
     }
 
-    pub fn load(&self, ordering: Ordering) -> Option<&'static T> {
-        let ptr = self.ptr.load(ordering);
+    pub fn load(&self) -> Option<&'static T> {
+        let ptr = self.ptr.load(Ordering::Acquire);
         // SAFETY: the pointer is null or was obtained from a `&'static T` and is never written
-        // through, and `T: Sync` makes the reference valid to use from any thread.
+        // through, `T: Sync` makes the reference valid to use from any thread, and the `Acquire`
+        // load synchronizes with the `Release` store that published it, so the pointee is fully
+        // initialized from this thread's point of view.
         unsafe { ptr.as_ref() }
     }
 
-    pub fn swap(&self, value: Option<&'static T>, ordering: Ordering) -> Option<&'static T> {
-        let previous_ptr = self.ptr.swap(to_ptr(value), ordering);
+    /// Stores `value` and returns the previous reference.
+    pub fn swap(&self, value: Option<&'static T>) -> Option<&'static T> {
+        // `Release` publishes `value`, `Acquire` makes the previous reference safe to read.
+        let previous_ptr = self.ptr.swap(to_ptr(value), Ordering::AcqRel);
         // SAFETY: same as in `load`.
         unsafe { previous_ptr.as_ref() }
     }
@@ -81,7 +86,7 @@ impl<T: Sync + fmt::Debug + 'static> fmt::Debug for AtomicStaticRef<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_tuple("AtomicStaticRef")
-            .field(&self.load(Ordering::Relaxed))
+            .field(&self.load())
             .finish()
     }
 }
@@ -194,23 +199,23 @@ mod tests {
     #[test]
     fn test_atomic_static_ref_load_swap() {
         let atomic_ref = AtomicStaticRef::<u64>::default();
-        assert!(atomic_ref.load(Ordering::Relaxed).is_none());
+        assert!(atomic_ref.load().is_none());
 
-        assert!(atomic_ref.swap(Some(&ONE), Ordering::Relaxed).is_none());
-        assert_eq!(atomic_ref.load(Ordering::Relaxed), Some(&1));
+        assert!(atomic_ref.swap(Some(&ONE)).is_none());
+        assert_eq!(atomic_ref.load(), Some(&1));
 
-        let previous = atomic_ref.swap(Some(&TWO), Ordering::Relaxed).unwrap();
+        let previous = atomic_ref.swap(Some(&TWO)).unwrap();
         assert!(std::ptr::eq(previous, &ONE));
-        assert_eq!(atomic_ref.load(Ordering::Relaxed), Some(&2));
+        assert_eq!(atomic_ref.load(), Some(&2));
 
-        assert_eq!(atomic_ref.swap(None, Ordering::Relaxed), Some(&2));
-        assert!(atomic_ref.load(Ordering::Relaxed).is_none());
+        assert_eq!(atomic_ref.swap(None), Some(&2));
+        assert!(atomic_ref.load().is_none());
     }
 
     #[test]
     fn test_atomic_static_ref_new() {
         static ATOMIC_REF: AtomicStaticRef<u64> = AtomicStaticRef::new(Some(&ONE));
-        assert_eq!(ATOMIC_REF.load(Ordering::Relaxed), Some(&1));
+        assert_eq!(ATOMIC_REF.load(), Some(&1));
     }
 
     #[test]
@@ -219,13 +224,33 @@ mod tests {
         let atomic_ref_clone = atomic_ref.clone();
         let stored_location = std::thread::spawn(move || {
             let location = Location::caller();
-            atomic_ref_clone.swap(Some(location), Ordering::Release);
+            atomic_ref_clone.swap(Some(location));
             location
         })
         .join()
         .unwrap();
-        let loaded_location = atomic_ref.load(Ordering::Acquire).unwrap();
+        let loaded_location = atomic_ref.load().unwrap();
         assert!(std::ptr::eq(loaded_location, stored_location));
+    }
+
+    #[test]
+    fn test_atomic_static_ref_publishes_runtime_value() {
+        // A value created at runtime and published by one thread must be fully initialized when
+        // another thread reads it. This relies on the internal `Release`/`Acquire` orderings.
+        let atomic_ref: &'static AtomicStaticRef<[u64; 8]> =
+            Box::leak(Box::new(AtomicStaticRef::default()));
+        let publisher = std::thread::spawn(move || {
+            let value: &'static [u64; 8] = Box::leak(Box::new([42; 8]));
+            atomic_ref.swap(Some(value));
+        });
+        let value = loop {
+            if let Some(value) = atomic_ref.load() {
+                break value;
+            }
+            std::hint::spin_loop();
+        };
+        assert_eq!(value, &[42; 8]);
+        publisher.join().unwrap();
     }
 
     #[test]
