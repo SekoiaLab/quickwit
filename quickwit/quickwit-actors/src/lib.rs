@@ -35,6 +35,7 @@ mod actor_state;
 pub mod channel_with_priority;
 mod command;
 mod envelope;
+mod long_hold;
 mod mailbox;
 mod observation;
 mod registry;
@@ -58,9 +59,12 @@ use thiserror::Error;
 use tracing::{info, warn};
 pub use universe::Universe;
 
-pub use self::actor_context::ActorContext;
+pub use self::actor_context::{ActorActivity, ActorContext, HandlerInFlight, OBSERVE_PENDING};
 pub use self::actor_state::ActorState;
 pub use self::channel_with_priority::{QueueCapacity, RecvError, SendError, TrySendError};
+pub use self::long_hold::{
+    LONG_HOLD_REPEAT_INTERVAL, LONG_HOLD_THRESHOLD, LongHold, LongHoldTracker,
+};
 pub use self::mailbox::{Inbox, Mailbox, WeakMailbox};
 pub use self::registry::ActorObservation;
 pub use self::supervisor::{Supervisor, SupervisorMetrics, SupervisorState};

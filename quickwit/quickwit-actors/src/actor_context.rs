@@ -16,12 +16,13 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::panic::Location;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use quickwit_common::metrics::IntCounter;
-use quickwit_common::{KillSwitch, Progress, ProtectedZoneGuard};
+use quickwit_common::{AtomicInstant, KillSwitch, Progress, ProtectedZoneGuard};
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, error};
 
@@ -63,8 +64,46 @@ pub struct ActorContextInner<A: Actor> {
     actor_state: AtomicState,
     backpressure_micros_counter_opt: Option<IntCounter>,
     observable_state_tx: watch::Sender<A::ObservableState>,
-    // Boolean marking the presence of an observe message in the actor's high priority queue.
-    observe_enqueued: AtomicBool,
+    // When the observe message currently in the actor's high priority queue was enqueued, if any.
+    observe_enqueued_at: AtomicInstant,
+    // The handler the actor is currently executing, if any.
+    handler_in_flight: Mutex<Option<HandlerInFlight>>,
+}
+
+/// Describes the handler an actor is currently executing.
+#[derive(Clone, Copy, Debug)]
+pub struct HandlerInFlight {
+    /// The type name of the message being handled, or the name of the lifecycle hook
+    /// (`initialize`, `on_drained_messages`).
+    pub message: &'static str,
+    pub started_at: Instant,
+}
+
+/// The pseudo message reported by [`ActorContext::activity`] for an actor that executes no
+/// handler but has not handled the `Observe` message enqueued by its supervisor.
+pub const OBSERVE_PENDING: &str = "observe-pending";
+
+/// Snapshot of what an actor is busy with, used to report actors that hold on to a
+/// single handler for a long time.
+#[derive(Clone, Copy, Debug)]
+pub struct ActorActivity {
+    pub handler: HandlerInFlight,
+    /// Where the actor entered its innermost protected zone, if it is in one.
+    pub protected_zone_location: Option<&'static Location<'static>>,
+}
+
+/// Clears the actor's handler in flight when dropped.
+pub(crate) struct HandlerInFlightGuard<'a> {
+    handler_in_flight: &'a Mutex<Option<HandlerInFlight>>,
+}
+
+impl Drop for HandlerInFlightGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .handler_in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
 }
 
 impl<A: Actor> ActorContext<A> {
@@ -82,7 +121,8 @@ impl<A: Actor> ActorContext<A> {
                 actor_state: AtomicState::default(),
                 observable_state_tx,
                 backpressure_micros_counter_opt,
-                observe_enqueued: AtomicBool::new(false),
+                observe_enqueued_at: AtomicInstant::default(),
+                handler_in_flight: Mutex::new(None),
             }
             .into(),
         }
@@ -139,15 +179,61 @@ impl<A: Actor> ActorContext<A> {
     /// In an ideal world, you should never need to call this function.
     /// It is only useful in some corner cases, like calling a long blocking
     /// from an external library that you trust.
+    #[track_caller]
     pub fn protect_zone(&self) -> ProtectedZoneGuard {
         self.progress.protect_zone()
     }
 
     /// Executes a future in a protected zone.
-    pub async fn protect_future<Fut, T>(&self, future: Fut) -> T
+    ///
+    /// This is a plain function returning a future, rather than an `async fn`, so that the
+    /// protected zone is attributed to the caller's source location.
+    #[track_caller]
+    pub fn protect_future<Fut, T>(&self, future: Fut) -> impl Future<Output = T>
     where Fut: Future<Output = T> {
-        let _guard = self.protect_zone();
-        future.await
+        self.progress.protect_future(future)
+    }
+
+    /// Marks the start of a handler. The returned guard marks its end when dropped.
+    pub(crate) fn enter_handler(&self, message: &'static str) -> HandlerInFlightGuard<'_> {
+        let handler = HandlerInFlight {
+            message,
+            started_at: Instant::now(),
+        };
+        *self
+            .handler_in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handler);
+        HandlerInFlightGuard {
+            handler_in_flight: &self.handler_in_flight,
+        }
+    }
+
+    /// Returns what the actor is busy with: the handler it is executing or, if it is executing
+    /// none, the pending `Observe` message it has not handled yet (see [`OBSERVE_PENDING`]).
+    ///
+    /// A healthy actor handles an `Observe` message within milliseconds, even when paused. An
+    /// `Observe` that stays pending means the actor is not running its message loop, for instance
+    /// because its task is never woken up or never polled.
+    pub fn activity(&self) -> Option<ActorActivity> {
+        let handler_in_flight_opt = *self
+            .handler_in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let handler = match handler_in_flight_opt {
+            Some(handler) => handler,
+            None => {
+                let observe_enqueued_at = self.observe_enqueued_at.load(Ordering::Relaxed)?;
+                HandlerInFlight {
+                    message: OBSERVE_PENDING,
+                    started_at: observe_enqueued_at,
+                }
+            }
+        };
+        Some(ActorActivity {
+            handler,
+            protected_zone_location: self.progress.protected_zone_location(),
+        })
     }
 
     /// Cooperatively yields, while keeping the actor protected.
@@ -198,13 +284,17 @@ impl<A: Actor> ActorContext<A> {
     /// This method is used to make sure we do not have Observe messages
     /// stacking up in the observe queue.
     pub(crate) fn set_observe_enqueued_and_return_previous(&self) -> bool {
-        self.observe_enqueued.swap(true, Ordering::Relaxed)
+        self.observe_enqueued_at
+            .set_if_none(Instant::now(), Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
     }
 
     /// Updates the observable state of the actor.
     pub fn observe(&self, actor: &mut A) -> A::ObservableState {
         let obs_state = actor.observable_state();
-        self.inner.observe_enqueued.store(false, Ordering::Relaxed);
+        self.inner
+            .observe_enqueued_at
+            .store(None, Ordering::Relaxed);
         let _ = self.observable_state_tx.send(obs_state.clone());
         obs_state
     }
@@ -236,70 +326,81 @@ impl<A: Actor> ActorContext<A> {
     /// This method hides logic to prevent an actor from being identified
     /// as frozen if the destination actor channel is saturated, and we
     /// are simply experiencing back pressure.
-    pub async fn send_message<DestActor, M>(
+    ///
+    /// Like the other sending methods, this is a plain function returning a future, rather than
+    /// an `async fn`, so that the protected zone is attributed to the caller's source location.
+    #[track_caller]
+    pub fn send_message<DestActor, M>(
         &self,
         mailbox: &Mailbox<DestActor>,
         msg: M,
-    ) -> Result<oneshot::Receiver<DestActor::Reply>, SendError>
+    ) -> impl Future<Output = Result<oneshot::Receiver<DestActor::Reply>, SendError>>
     where
         DestActor: DeferableReplyHandler<M>,
         M: fmt::Debug + Send + 'static,
     {
-        let _guard = self.protect_zone();
-        debug!(from=%self.self_mailbox.actor_instance_id(), send=%mailbox.actor_instance_id(), msg=?msg);
-        mailbox
-            .send_message_with_backpressure_counter(
-                msg,
-                self.backpressure_micros_counter_opt.as_ref(),
-            )
-            .await
+        self.progress.protect_future(async move {
+            debug!(from=%self.self_mailbox.actor_instance_id(), send=%mailbox.actor_instance_id(), msg=?msg);
+            mailbox
+                .send_message_with_backpressure_counter(
+                    msg,
+                    self.backpressure_micros_counter_opt.as_ref(),
+                )
+                .await
+        })
     }
 
-    pub async fn ask<DestActor, M, T>(
+    #[track_caller]
+    pub fn ask<DestActor, M, T>(
         &self,
         mailbox: &Mailbox<DestActor>,
         msg: M,
-    ) -> Result<T, AskError<Infallible>>
+    ) -> impl Future<Output = Result<T, AskError<Infallible>>>
     where
         DestActor: DeferableReplyHandler<M, Reply = T>,
         M: fmt::Debug + Send + 'static,
     {
-        let _guard = self.protect_zone();
-        debug!(from=%self.self_mailbox.actor_instance_id(), send=%mailbox.actor_instance_id(), msg=?msg, "ask");
-        mailbox
-            .ask_with_backpressure_counter(msg, self.backpressure_micros_counter_opt.as_ref())
-            .await
+        self.progress.protect_future(async move {
+            debug!(from=%self.self_mailbox.actor_instance_id(), send=%mailbox.actor_instance_id(), msg=?msg, "ask");
+            mailbox
+                .ask_with_backpressure_counter(msg, self.backpressure_micros_counter_opt.as_ref())
+                .await
+        })
     }
 
     /// Similar to `send_message`, except this method
     /// waits asynchronously for the actor reply.
-    pub async fn ask_for_res<DestActor, M, T, E>(
+    #[track_caller]
+    pub fn ask_for_res<DestActor, M, T, E>(
         &self,
         mailbox: &Mailbox<DestActor>,
         msg: M,
-    ) -> Result<T, AskError<E>>
+    ) -> impl Future<Output = Result<T, AskError<E>>>
     where
         DestActor: DeferableReplyHandler<M, Reply = Result<T, E>>,
         M: fmt::Debug + Send + Sync + 'static,
         E: fmt::Debug,
     {
-        let _guard = self.protect_zone();
-        debug!(from=%self.self_mailbox.actor_instance_id(), send=%mailbox.actor_instance_id(), msg=?msg, "ask");
-        mailbox.ask_for_res(msg).await
+        self.progress.protect_future(async move {
+            debug!(from=%self.self_mailbox.actor_instance_id(), send=%mailbox.actor_instance_id(), msg=?msg, "ask");
+            mailbox.ask_for_res(msg).await
+        })
     }
 
     /// Send the Success message to terminate the destination actor with the Success exit status.
     ///
     /// The message is queued like any regular message, so that pending messages will be processed
     /// first.
-    pub async fn send_exit_with_success<Dest: Actor>(
+    #[track_caller]
+    pub fn send_exit_with_success<Dest: Actor>(
         &self,
         mailbox: &Mailbox<Dest>,
-    ) -> Result<(), SendError> {
-        let _guard = self.protect_zone();
-        debug!(from=%self.self_mailbox.actor_instance_id(), to=%mailbox.actor_instance_id(), "success");
-        mailbox.send_message(Command::ExitWithSuccess).await?;
-        Ok(())
+    ) -> impl Future<Output = Result<(), SendError>> {
+        self.progress.protect_future(async move {
+            debug!(from=%self.self_mailbox.actor_instance_id(), to=%mailbox.actor_instance_id(), "success");
+            mailbox.send_message(Command::ExitWithSuccess).await?;
+            Ok(())
+        })
     }
 
     /// Sends a message to an actor's own mailbox.

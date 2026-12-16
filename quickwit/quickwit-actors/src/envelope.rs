@@ -50,6 +50,11 @@ impl<A: Actor> Envelope<A> {
         }
     }
 
+    /// Returns the type name of the message.
+    pub fn message_type_name(&self) -> &'static str {
+        self.handler_envelope.message_type_name()
+    }
+
     /// Executes the captured handle function.
     ///
     /// When exiting, also returns the message type name.
