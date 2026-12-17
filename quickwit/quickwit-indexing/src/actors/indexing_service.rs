@@ -1679,9 +1679,15 @@ mod tests {
         let observation = indexing_server_handle.process_pending_and_observe().await;
         assert_eq!(observation.num_running_pipelines, 0);
         assert_eq!(observation.num_running_merge_pipelines, 0);
-        universe.sleep(SUPERVISE_LOOP_INTERVAL).await;
-        // Check that the merge pipeline is also shut down as they are no more indexing pipeilne on
-        // the index.
+        // Check that the merge pipeline is also shut down as they are no more indexing pipeline on
+        // the index. It exits from its own supervise loop, once all its actors have exited: wait
+        // for it rather than for a single interval, which races with that loop.
+        for _ in 0..10 {
+            if universe.get_one::<MergePipeline>().is_none() {
+                break;
+            }
+            universe.sleep(SUPERVISE_LOOP_INTERVAL).await;
+        }
         assert!(universe.get_one::<MergePipeline>().is_none());
         // It may or may not panic
         universe.quit().await;

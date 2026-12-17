@@ -174,8 +174,11 @@ impl<A: Actor> ActorContext<A> {
     pub async fn sleep(&self, duration: Duration) {
         let scheduler_client = &self.spawn_ctx().scheduler_client;
         scheduler_client.dec_no_advance_time();
-        scheduler_client.sleep(duration).await;
+        let wake_up_guard_opt = scheduler_client.sleep_and_hold_time(duration).await;
+        // Restore the actor's guard before releasing the wake-up one, so that time cannot advance
+        // in between.
         scheduler_client.inc_no_advance_time();
+        drop(wake_up_guard_opt);
     }
 
     #[cfg(any(test, feature = "testsuite"))]
