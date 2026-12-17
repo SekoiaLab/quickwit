@@ -483,4 +483,159 @@ mod tests {
                 .is_empty()
         );
     }
+
+    /// A publish from a metastore that predates the migration locks its index row, then
+    /// writes the metadata. The migration must wait for it rather than deadlock with it.
+    #[tokio::test]
+    #[serial_test::file_serial]
+    async fn test_source_checkpoints_migration_waits_for_publish_in_progress() {
+        use quickwit_common::rand::append_random_suffix;
+        use quickwit_proto::types::Position;
+
+        use crate::IndexMetadata;
+        use crate::checkpoint::{IndexCheckpointDelta, PartitionId, SourceCheckpointDelta};
+
+        dotenvy::dotenv().ok();
+        let uri: Uri = std::env::var("QW_TEST_DATABASE_URL")
+            .expect("environment variable `QW_TEST_DATABASE_URL` should be set")
+            .parse()
+            .expect("environment variable `QW_TEST_DATABASE_URL` should be a valid URI");
+        let connection_pool =
+            establish_connection(&uri, 1, 5, Duration::from_secs(2), None, None, false)
+                .await
+                .unwrap();
+        run_migrations(&connection_pool, false, false)
+            .await
+            .unwrap();
+        run_fork_migrations(&connection_pool, false, false)
+            .await
+            .unwrap();
+
+        let find_migration = |is_up_migration: bool| {
+            get_migrations()
+                .iter()
+                .find(|migration| {
+                    migration.version == SOURCE_CHECKPOINTS_MIGRATION_VERSION
+                        && migration.migration_type.is_up_migration() == is_up_migration
+                })
+                .unwrap()
+                .clone()
+        };
+        {
+            let mut tx = connection_pool.begin().await.unwrap();
+            let conn = tx.acquire().await.unwrap();
+            set_schema_to_fork_migrations_temporarily(&mut *conn)
+                .await
+                .unwrap();
+            conn.revert(&find_migration(false)).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let index_id = append_random_suffix("test-source-checkpoints-deadlock");
+        let mut index_metadata =
+            IndexMetadata::for_test(&index_id, &format!("ram:///indexes/{index_id}"));
+        let partition_delta =
+            |from_position: Position, to_position: Position| IndexCheckpointDelta {
+                source_id: "test-source".to_string(),
+                source_delta: SourceCheckpointDelta::from_partition_delta(
+                    PartitionId::from("0"),
+                    from_position,
+                    to_position,
+                )
+                .unwrap(),
+            };
+        // The backfill inserts a row for this index, so it checks its foreign key.
+        index_metadata
+            .checkpoint
+            .try_apply_delta(partition_delta(
+                Position::Beginning,
+                Position::offset(10u64),
+            ))
+            .unwrap();
+        let index_uid = index_metadata.index_uid.to_string();
+        sqlx::query(
+            "INSERT INTO indexes (index_uid, index_id, index_metadata_json) VALUES ($1, $2, $3)",
+        )
+        .bind(&index_uid)
+        .bind(&index_id)
+        .bind(serde_json::to_string(&index_metadata).unwrap())
+        .execute(&connection_pool)
+        .await
+        .unwrap();
+
+        // The publish locks its index row.
+        let mut publish_tx = connection_pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM indexes WHERE index_uid = $1 FOR UPDATE")
+            .bind(&index_uid)
+            .execute(publish_tx.as_mut())
+            .await
+            .unwrap();
+
+        // The migration starts and waits for a lock.
+        let migration_pool = connection_pool.clone();
+        let up_migration = find_migration(true);
+        let migration_handle = tokio::spawn(async move {
+            let mut tx = migration_pool.begin().await?;
+            let conn = tx.acquire().await?;
+            set_schema_to_fork_migrations_temporarily(&mut *conn)
+                .await
+                .unwrap();
+            conn.apply(&up_migration).await?;
+            tx.commit().await?;
+            anyhow::Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let num_waiting_migrations: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND \
+                     query LIKE '%SET LOCAL lock_timeout%'",
+                )
+                .fetch_one(&connection_pool)
+                .await
+                .unwrap();
+                if num_waiting_migrations > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the migration should wait for the publish");
+
+        // The publish writes the metadata and commits.
+        index_metadata
+            .checkpoint
+            .try_apply_delta(partition_delta(
+                Position::offset(10u64),
+                Position::offset(42u64),
+            ))
+            .unwrap();
+        sqlx::query("UPDATE indexes SET index_metadata_json = $1 WHERE index_uid = $2")
+            .bind(serde_json::to_string(&index_metadata).unwrap())
+            .bind(&index_uid)
+            .execute(publish_tx.as_mut())
+            .await
+            .unwrap();
+        publish_tx.commit().await.unwrap();
+
+        // The migration then completes and backfills the published checkpoint.
+        tokio::time::timeout(Duration::from_secs(10), migration_handle)
+            .await
+            .expect("the migration should complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored_checkpoints(&connection_pool, &index_uid).await,
+            [(
+                "test-source".to_string(),
+                "0".to_string(),
+                Position::offset(42u64).to_string()
+            )]
+        );
+
+        sqlx::query("DELETE FROM indexes WHERE index_uid = $1")
+            .bind(&index_uid)
+            .execute(&connection_pool)
+            .await
+            .unwrap();
+    }
 }

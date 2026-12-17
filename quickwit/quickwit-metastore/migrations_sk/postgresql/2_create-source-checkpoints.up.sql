@@ -5,6 +5,15 @@
 -- quickly. The metastore retries the migration on its next start.
 SET LOCAL lock_timeout = '5s';
 
+-- Lock out every write to `indexes` before doing anything else. The SHARE ROW
+-- EXCLUSIVE lock that `CREATE TABLE` and `CREATE TRIGGER` take below is not enough:
+-- it lets a publish lock its index row with `SELECT ... FOR UPDATE`, then wait for
+-- this migration on its `UPDATE`, while the foreign key check of the backfill waits
+-- for that row lock: a deadlock. EXCLUSIVE also conflicts with row locks, so this
+-- statement waits for the transactions that hold one to finish, and later ones wait
+-- for this migration to commit. Plain reads are not blocked.
+LOCK TABLE public.indexes IN EXCLUSIVE MODE;
+
 -- Checkpoints of the sources that do not use the shard API (e.g. Kafka), one row
 -- per partition. `index_metadata_json` remains the source of truth: the trigger
 -- below derives these rows from it.
@@ -72,10 +81,9 @@ $$ LANGUAGE plpgsql;
 -- The triggers run in the transaction of the statement that writes the metadata,
 -- so the rows always match the JSON, whichever metastore version wrote it.
 --
--- Creating them takes a SHARE ROW EXCLUSIVE lock on `indexes`, held until this
--- migration commits. The lock is granted once the writes in progress commit, and
--- later writes wait for this migration to commit, then fire the triggers. The
--- backfill below therefore sees every write made without the triggers.
+-- Writes to `indexes` wait for this migration to commit (see the lock above), then
+-- fire the triggers. The backfill below therefore sees every write made without
+-- the triggers.
 DROP TRIGGER IF EXISTS sync_source_checkpoints_on_insert ON public.indexes;
 CREATE TRIGGER sync_source_checkpoints_on_insert
     AFTER INSERT ON public.indexes
