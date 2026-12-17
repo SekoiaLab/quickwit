@@ -15,18 +15,32 @@
 //! The positions of the checkpoints stored in the index metadata are read from and
 //! written to the `source_checkpoints` table, one row per partition.
 //!
-//! The `checkpoint` field of the index metadata JSON still decides which sources have
-//! a checkpoint: a source without any row keeps an empty checkpoint, and a source
-//! absent from the JSON (never added, or reset) has none.
+//! The `checkpoint` field of the index metadata JSON only decides which sources have
+//! a checkpoint: it keeps an empty checkpoint per source (see
+//! [`index_metadata_json`]). A source without any row has an empty checkpoint, and a
+//! source absent from the JSON (never added, or reset) has none.
 
 use std::collections::HashMap;
 
-use quickwit_proto::metastore::MetastoreResult;
+use quickwit_proto::metastore::{MetastoreResult, serde_utils};
 use quickwit_proto::types::{IndexUid, Position, SourceId};
 use sqlx::{Executor, Postgres};
 
 use crate::IndexMetadata;
 use crate::checkpoint::{IndexCheckpoint, PartitionId, SourceCheckpoint};
+
+/// Serializes `index_metadata` as it is stored in `index_metadata_json`: without the
+/// checkpoint positions, which only live in the `source_checkpoints` table.
+///
+/// Each source keeps an empty checkpoint, because the keys of the `checkpoint` field
+/// tell which sources have a checkpoint: a source without one cannot be indexed.
+pub(super) fn index_metadata_json(index_metadata: &IndexMetadata) -> MetastoreResult<String> {
+    let mut stored_index_metadata = index_metadata.clone();
+    for (_, source_checkpoint) in stored_index_metadata.checkpoint.iter_mut() {
+        *source_checkpoint = SourceCheckpoint::default();
+    }
+    serde_utils::to_json_str(&stored_index_metadata)
+}
 
 /// Replaces the positions of the checkpoints of `indexes_metadata` with the rows of the
 /// `source_checkpoints` table.
