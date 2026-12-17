@@ -19,6 +19,8 @@ mod field_mapping_entry;
 mod field_mapping_type;
 mod field_presence;
 mod mapping_tree;
+#[cfg(test)]
+mod schema_regression_tests;
 mod tantivy_val_to_json;
 mod tokenizer_entry;
 
