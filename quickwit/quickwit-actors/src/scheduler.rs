@@ -134,13 +134,19 @@ impl SchedulerClient {
 
     pub async fn sleep(&self, duration: Duration) {
         let (oneshot_tx, oneshot_rx) = oneshot::channel();
+        let weak_inner = Arc::downgrade(&self.inner);
         self.schedule_event(
             move || {
-                let _ = oneshot_tx.send(());
+                // Once woken up, the sleeping task has not acted yet: time must not advance
+                // until it resumes.
+                let guard_opt = weak_inner
+                    .upgrade()
+                    .map(|inner| SchedulerClient { inner }.no_advance_time_guard());
+                let _ = oneshot_tx.send(guard_opt);
             },
             duration,
         );
-        let _ = oneshot_rx.await;
+        let _guard_opt = oneshot_rx.await;
     }
 
     pub async fn timeout<O>(
