@@ -13,7 +13,11 @@
 --    the previous version can start: roll its image out.
 -- 2. Once no metastore runs this version any more, run this file. Until then, the
 --    metastores of this version keep advancing positions in the table only, so the
---    positions copied into the JSON below would lag behind.
+--    positions copied into the JSON below would lag behind. Run it in a single
+--    transaction that stops at the first error:
+--    `psql --single-transaction -v ON_ERROR_STOP=1 -f <this file>`.
+--    Outside a transaction, `LOCK TABLE` fails, `SET LOCAL` has no effect, and each
+--    statement commits on its own.
 
 -- Writes to `indexes` wait until this script commits: bound how long.
 SET LOCAL lock_timeout = '5s';
