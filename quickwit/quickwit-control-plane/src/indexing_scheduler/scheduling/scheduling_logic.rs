@@ -511,8 +511,15 @@ fn place_unassigned_shards_single_source(
     // pipelines per indexer for a source (except if there aren't enough nodes).
     let target_limit_num_shards_per_indexer_per_source =
         3 * MAX_LOAD_PER_PIPELINE.cpu_millis() / source.load_per_shard.get();
+    // The shards of the source that are already assigned count too.
+    let total_num_shards: u32 = num_shards
+        + solution
+            .indexer_assignments
+            .iter()
+            .map(|indexer_assignment| indexer_assignment.num_shards(source.source_ord))
+            .sum::<u32>();
     let limit_num_shards_per_indexer_per_source = target_limit_num_shards_per_indexer_per_source
-        .max(num_shards.div_ceil(num_indexers as u32));
+        .max(total_num_shards.div_ceil(num_indexers as u32));
     for PlacementCandidate {
         indexer_ord,
         available_capacity,
@@ -573,6 +580,21 @@ mod tests {
     use quickwit_proto::indexing::mcpu;
 
     use super::*;
+
+    #[test]
+    fn test_place_shards_of_partially_assigned_source_on_fewer_indexers() {
+        // 24 pipelines spread 8/8/8, then one indexer leaves: its 8 pipelines must fit on the
+        // 2 others even though they already run more than 3 pipelines of the source.
+        let mut problem =
+            SchedulingProblem::with_indexer_cpu_capacities(vec![mcpu(16_000), mcpu(16_000)]);
+        problem.add_source(24, NonZeroU32::new(3_200).unwrap());
+        let mut previous_solution = problem.new_solution();
+        previous_solution.indexer_assignments[0].add_shards(0, 8);
+        previous_solution.indexer_assignments[1].add_shards(0, 8);
+        let solution = solve(problem, previous_solution);
+        assert_eq!(solution.indexer_assignments[0].num_shards(0), 12);
+        assert_eq!(solution.indexer_assignments[1].num_shards(0), 12);
+    }
 
     #[test]
     fn test_remove_extraneous_shards() {
