@@ -133,12 +133,21 @@ impl SchedulerClient {
     }
 
     pub async fn sleep(&self, duration: Duration) {
+        self.sleep_and_hold_time(duration).await;
+    }
+
+    /// Sleeps, then returns a guard that keeps time from advancing.
+    ///
+    /// Once woken up, the sleeping task has not acted yet: time must not advance until it
+    /// resumes. The guard is taken when the sleep fires, and handed over to the caller.
+    pub(crate) async fn sleep_and_hold_time(
+        &self,
+        duration: Duration,
+    ) -> Option<NoAdvanceTimeGuard> {
         let (oneshot_tx, oneshot_rx) = oneshot::channel();
         let weak_inner = Arc::downgrade(&self.inner);
         self.schedule_event(
             move || {
-                // Once woken up, the sleeping task has not acted yet: time must not advance
-                // until it resumes.
                 let guard_opt = weak_inner
                     .upgrade()
                     .map(|inner| SchedulerClient { inner }.no_advance_time_guard());
@@ -146,7 +155,7 @@ impl SchedulerClient {
             },
             duration,
         );
-        let _guard_opt = oneshot_rx.await;
+        oneshot_rx.await.ok().flatten()
     }
 
     pub async fn timeout<O>(
@@ -300,6 +309,10 @@ impl Scheduler {
         }
         let new_join_handle: JoinHandle<()> = tokio::task::spawn(async move {
             if timeout.is_zero() {
+                // This runs on every jump of accelerated time, and the tests depend on it:
+                // `tokio::task::yield_now` defers the wake-up until the worker has run the tasks
+                // that are already runnable, so the events that are due fire only after those
+                // tasks have acted. Calling `process_time` directly makes actor tests fail.
                 tokio::task::yield_now().await;
             } else {
                 tokio::time::sleep(timeout).await;

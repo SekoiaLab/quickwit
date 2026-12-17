@@ -355,6 +355,16 @@ mod tests {
         scheduler.duration_until_next_evaluation().unwrap() + Duration::from_secs(1)
     }
 
+    /// The executor schedules its execution passes from the wall clock, not from the simulated
+    /// clock. Started within a few seconds of an evaluation date, a test that sleeps until that
+    /// date would also see the next pass: wait for the date to pass first.
+    async fn wait_until_away_from_evaluation_date() {
+        let duration_until_next_evaluation = shift_time_by() - Duration::from_secs(1);
+        if duration_until_next_evaluation < Duration::from_secs(5) {
+            tokio::time::sleep(duration_until_next_evaluation + Duration::from_secs(1)).await;
+        }
+    }
+
     #[tokio::test]
     async fn test_retention_executor_refresh() -> anyhow::Result<()> {
         let mut mock_metastore = MockMetastoreService::new();
@@ -459,7 +469,7 @@ mod tests {
 
         mock_metastore
             .expect_list_splits()
-            .times(2..=4)
+            .times(2)
             .returning(|list_splits_request| {
                 let query = list_splits_request.deserialize_list_splits_query().unwrap();
                 assert_eq!(query.split_states, &[SplitState::Published]);
@@ -480,7 +490,7 @@ mod tests {
 
         mock_metastore
             .expect_mark_splits_for_deletion()
-            .times(1..=3)
+            .times(1)
             .returning(|mark_splits_for_deletion_request| {
                 let index_uid: IndexUid = mark_splits_for_deletion_request.index_uid().clone();
                 assert_eq!(index_uid.index_id, "index-1");
@@ -491,6 +501,7 @@ mod tests {
                 Ok(EmptyResponse {})
             });
 
+        wait_until_away_from_evaluation_date().await;
         let retention_policy_executor =
             RetentionPolicyExecutor::new(MetastoreServiceClient::from_mock(mock_metastore));
         let universe = Universe::with_accelerated_time();
@@ -569,7 +580,7 @@ mod tests {
             });
         mock_metastore
             .expect_mark_splits_for_deletion()
-            .times(1..)
+            .times(1)
             .returning(move |mark_splits_for_deletion_request| {
                 assert_eq!(
                     mark_splits_for_deletion_request.split_ids,
@@ -592,18 +603,15 @@ mod tests {
         let mut retention_policy_executor =
             RetentionPolicyExecutor::new(MetastoreServiceClient::from_mock(mock_metastore));
         retention_policy_executor.timestamp_mode = timestamp_mode;
+        wait_until_away_from_evaluation_date().await;
         let universe = Universe::with_accelerated_time();
         let (_mailbox, handle) = universe.spawn_builder().spawn(retention_policy_executor);
         handle.process_pending_and_observe().await;
 
         universe.sleep(shift_time_by()).await;
         let counters = handle.process_pending_and_observe().await.state;
-        // Depending on the wall clock, the hourly schedule can fire more than once.
-        assert!(counters.num_execution_passes >= 1);
-        assert_eq!(
-            counters.num_expired_splits,
-            2 * counters.num_execution_passes
-        );
+        assert_eq!(counters.num_execution_passes, 1);
+        assert_eq!(counters.num_expired_splits, 2);
         universe.assert_quit().await;
     }
 

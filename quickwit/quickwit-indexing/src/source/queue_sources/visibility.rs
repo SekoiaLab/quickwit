@@ -238,10 +238,14 @@ mod tests {
     use super::*;
     use crate::source::queue_sources::memory_queue::MemoryQueueForTests;
 
+    // The visibility task works with real deadlines (`Instant`), so these tests run in real time:
+    // with accelerated time, the task re-arms itself on a clock that keeps jumping and extends the
+    // visibility in a busy loop.
+
     #[tokio::test]
     async fn test_visibility_task_request_last_extension() {
         // actor context
-        let universe = Universe::with_accelerated_time();
+        let universe = Universe::new();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox();
         let (observable_state_tx, _observable_state_rx) = watch::channel(serde_json::Value::Null);
         let ctx: SourceContext =
@@ -278,6 +282,10 @@ mod tests {
         let next_deadline = queue.next_visibility_deadline(&ack_id).unwrap();
         assert!(initial_deadline < next_deadline);
         assert!(!handle.extension_failed());
+        // The first extension is due `request_timeout + request_margin` before the initial
+        // deadline, and the next one about a second later.
+        let observation = handle.actor_handle.observe().await;
+        assert_eq!(observation["extension_count"], 1);
         handle.request_last_extension().await.unwrap();
         assert!(
             Instant::now() + Duration::from_secs(4)
@@ -289,7 +297,7 @@ mod tests {
     #[tokio::test]
     async fn test_visibility_task_stop_on_drop() {
         // actor context
-        let universe = Universe::with_accelerated_time();
+        let universe = Universe::new();
         let (source_mailbox, _source_inbox) = universe.create_test_mailbox();
         let (observable_state_tx, _observable_state_rx) = watch::channel(serde_json::Value::Null);
         let ctx: SourceContext =
