@@ -17,8 +17,10 @@ use std::fmt;
 use std::future::Future;
 use std::ops::Deref;
 use std::panic::Location;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use quickwit_common::metrics::IntCounter;
@@ -103,6 +105,36 @@ impl Drop for HandlerInFlightGuard<'_> {
             .handler_in_flight
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+/// Yields to the tokio scheduler, once, by waking the task from its own poll.
+///
+/// `tokio::task::yield_now` defers the wake-up to the worker thread that polled the task: the task
+/// becomes runnable again only when that worker runs out of work or runs its maintenance, which
+/// happens once every `event_interval` (61 by default) task polls. Until then the task is in no run
+/// queue, so idle workers cannot steal it. On a worker that keeps running long polls, which actors
+/// with long synchronous handlers do under load, a yielded actor can wait minutes before being
+/// polled again, even when the other workers are idle.
+///
+/// A task that wakes itself while being polled is instead pushed to the back of the run queue of
+/// its worker, and an idle worker is notified: any worker can then run it. This is what
+/// `tokio::task::yield_now` did before tokio 1.23 (tokio-rs/tokio#5223).
+#[derive(Debug, Default)]
+struct YieldNow {
+    yielded: bool,
+}
+
+impl Future for YieldNow {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.yielded {
+            return Poll::Ready(());
+        }
+        self.yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -237,8 +269,14 @@ impl<A: Actor> ActorContext<A> {
     }
 
     /// Cooperatively yields, while keeping the actor protected.
-    pub async fn yield_now(&self) {
-        self.protect_future(tokio::task::yield_now()).await;
+    ///
+    /// This is a plain function returning a future, rather than an `async fn`, so that the
+    /// protected zone is attributed to the caller's source location.
+    ///
+    /// It does not use `tokio::task::yield_now`: see [`YieldNow`].
+    #[track_caller]
+    pub fn yield_now(&self) -> impl Future<Output = ()> {
+        self.protect_future(YieldNow::default())
     }
 
     /// Gets a copy of the actor kill switch.

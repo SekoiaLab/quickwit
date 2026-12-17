@@ -607,6 +607,9 @@ async fn test_drain_is_called() {
     let universe = Universe::with_accelerated_time();
     let test_actor_with_drain = TestActorWithDrain::default();
     let (mailbox, handle) = universe.spawn_builder().spawn(test_actor_with_drain);
+    // An observation is a message too: the actor drains its mailbox after handling it. Each
+    // `universe.sleep` lets that drain happen before the next messages are sent, so that the
+    // counts do not depend on when the actor is scheduled again after yielding.
     assert_eq!(
         *handle.process_pending_and_observe().await,
         ProcessAndDrainCounts {
@@ -614,26 +617,30 @@ async fn test_drain_is_called() {
             drain_calls_count: 0
         }
     );
+    universe.sleep(Duration::from_millis(1)).await;
     handle.pause();
     mailbox.send_message(()).await.unwrap();
     mailbox.send_message(()).await.unwrap();
     mailbox.send_message(()).await.unwrap();
     handle.resume();
     universe.sleep(Duration::from_millis(1)).await;
+    // One drain after the first observation, one after the three messages.
     assert_eq!(
         *handle.process_pending_and_observe().await,
         ProcessAndDrainCounts {
             process_calls_count: 3,
-            drain_calls_count: 1
+            drain_calls_count: 2
         }
     );
+    universe.sleep(Duration::from_millis(1)).await;
     mailbox.send_message(()).await.unwrap();
     universe.sleep(Duration::from_millis(1)).await;
+    // One more drain after the second observation, one after the fourth message.
     assert_eq!(
         *handle.process_pending_and_observe().await,
         ProcessAndDrainCounts {
             process_calls_count: 4,
-            drain_calls_count: 2
+            drain_calls_count: 4
         }
     );
     universe.assert_quit().await;
@@ -930,4 +937,38 @@ async fn test_actor_activity_clears_handled_observe() {
     handle.process_pending_and_observe().await;
     assert!(handle.activity().is_none());
     universe.assert_quit().await;
+}
+
+#[test]
+fn test_actor_yield_now_can_resume_on_another_worker() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let universe = Universe::new();
+        let (mailbox, _inbox) = universe.create_test_mailbox::<PingReceiverActor>();
+        let (observable_state_tx, _observable_state_rx) = tokio::sync::watch::channel(0);
+        let ctx = ActorContext::for_test(&universe, mailbox, observable_state_tx);
+        let yielding_task = tokio::spawn(async move {
+            // Spawned from this worker, the blocking task goes to the worker's LIFO slot: the
+            // worker runs it as soon as this task yields, and the other worker cannot
+            // steal it.
+            let blocking_task =
+                tokio::spawn(async { std::thread::sleep(std::time::Duration::from_secs(3)) });
+            let yield_start = std::time::Instant::now();
+            ctx.yield_now().await;
+            (yield_start.elapsed(), blocking_task)
+        });
+        let (yield_duration, blocking_task) = yielding_task.await.unwrap();
+        // The other worker is idle: it must resume the yielding task right away, instead of the
+        // task waiting for its own worker to be done with the blocking task.
+        assert!(
+            yield_duration < std::time::Duration::from_secs(1),
+            "the yielding task waited {yield_duration:?} for the worker it yielded on"
+        );
+        blocking_task.await.unwrap();
+        universe.assert_quit().await;
+    });
 }

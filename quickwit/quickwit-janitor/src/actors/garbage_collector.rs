@@ -459,7 +459,7 @@ mod tests {
         let mut mock_metastore = MockMetastoreService::new();
         mock_metastore
             .expect_list_indexes_metadata()
-            .times(3)
+            .times(2)
             .returning(|_list_indexes_metadata| {
                 let indexes_metadata = vec![IndexMetadata::for_test(
                     "test-index",
@@ -469,7 +469,7 @@ mod tests {
             });
         mock_metastore
             .expect_list_splits()
-            .times(6)
+            .times(4)
             .returning(|list_splits_request| {
                 let query = list_splits_request.deserialize_list_splits_query().unwrap();
                 let splits = match query.split_states[0] {
@@ -488,7 +488,7 @@ mod tests {
             });
         mock_metastore
             .expect_mark_splits_for_deletion()
-            .times(3)
+            .times(2)
             .returning(|mark_splits_for_deletion_request| {
                 let index_uid: IndexUid = mark_splits_for_deletion_request.index_uid().clone();
                 assert_eq!(&index_uid.index_id, "test-index");
@@ -497,7 +497,7 @@ mod tests {
             });
         mock_metastore
             .expect_delete_splits()
-            .times(3)
+            .times(2)
             .returning(|delete_splits_request| {
                 let index_uid: IndexUid = delete_splits_request.index_uid().clone();
                 assert_eq!(&index_uid.index_id, "test-index");
@@ -560,7 +560,7 @@ mod tests {
         let mut mock_metastore = MockMetastoreService::new();
         mock_metastore
             .expect_list_indexes_metadata()
-            .times(4)
+            .times(3)
             .returning(|_list_indexes_request| {
                 Err(MetastoreError::Db {
                     message: "fail to list indexes".to_string(),
