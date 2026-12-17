@@ -63,6 +63,7 @@ use crate::search_permit_provider::{
 };
 use crate::service::{SearcherContext, deserialize_doc_mapper};
 use crate::soft_delete_query::SoftDeleteQuery;
+use crate::tag_advisor::LeafTagAdvisor;
 use crate::{QuickwitAggregations, SearchError};
 
 async fn get_split_footer_from_cache_or_fetch(
@@ -669,6 +670,11 @@ async fn leaf_search_single_split(
         let cpu_start = Instant::now();
         let cpu_thread_pool_wait_microsecs = cpu_start.duration_since(warmup_end);
         let _span_guard = span.enter();
+        // Evaluated first, so that the split counts even if it is pruned below or if its search
+        // fails.
+        if let Some(tag_advisor) = &ctx_clone.tag_advisor {
+            tag_advisor.evaluate_split(&searcher, &warmup_info);
+        }
         // Our search execution has been scheduled, let's check if we can improve the
         // request based on the results of the preceding searches
         let Some(simplified_search_request) =
@@ -1380,6 +1386,11 @@ pub async fn multi_index_leaf_search(
                 ))
             })?
             .clone();
+        let tag_advisor = LeafTagAdvisor::for_leaf_request(
+            &doc_mapper,
+            &search_request.query_ast,
+            leaf_search_request_ref.split_offsets.len(),
+        );
 
         join_set.spawn({
             let storage_resolver = storage_resolver.clone();
@@ -1398,6 +1409,7 @@ pub async fn multi_index_leaf_search(
                     aggregation_limits,
                     query_complexity_factor,
                     remaining_cost,
+                    tag_advisor,
                 )
                 .await
             }
@@ -1504,6 +1516,7 @@ pub async fn single_doc_mapping_leaf_search(
     aggregations_limits: AggregationLimitsGuard,
     query_complexity_factor: f32,
     remaining_cost: Arc<QueryRemainingCost>,
+    tag_advisor: Option<LeafTagAdvisor>,
 ) -> Result<LeafSearchResponse, SearchError> {
     let num_docs: u64 = splits.iter().map(|split| split.num_docs).sum();
     let num_splits = splits.len();
@@ -1548,6 +1561,7 @@ pub async fn single_doc_mapping_leaf_search(
         incremental_merge_collector: incremental_merge_collector.clone(),
         doc_mapper: doc_mapper.clone(),
         split_filter: split_filter.clone(),
+        tag_advisor,
     });
 
     let mut join_set = JoinSet::new();
@@ -1696,6 +1710,8 @@ struct LeafSearchContext {
     incremental_merge_collector: Arc<Mutex<IncrementalCollector>>,
     doc_mapper: Arc<DocMapper>,
     split_filter: Arc<RwLock<CanSplitDoBetter>>,
+    /// Exports its counts when dropped, once all the split searches of the request are done.
+    tag_advisor: Option<LeafTagAdvisor>,
 }
 
 #[allow(clippy::too_many_arguments)]

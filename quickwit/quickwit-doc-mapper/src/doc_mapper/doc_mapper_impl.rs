@@ -743,6 +743,20 @@ impl DocMapper {
         self.tag_field_names.clone()
     }
 
+    /// Returns true if the field is not a tag field yet but could be declared as one: an indexed
+    /// top-level field, either a string with the `raw` tokenizer or a u64/i64.
+    pub fn is_tag_eligible(&self, field_name: &str) -> bool {
+        if self.tag_field_names.contains(field_name) {
+            return false;
+        }
+        if validate_tag(field_name, &self.schema).is_err() {
+            return false;
+        }
+        self.schema
+            .get_field(field_name)
+            .is_ok_and(|field| self.schema.get_field_entry(field).is_indexed())
+    }
+
     /// Returns the maximum number of partitions.
     pub fn max_num_partitions(&self) -> NonZeroU32 {
         self.max_num_partitions
@@ -1072,6 +1086,42 @@ mod tests {
             .to_string(),
             "timestamp field `my\\.timestamp\\.` should not end with a `.`",
         )
+    }
+
+    #[test]
+    fn test_is_tag_eligible() {
+        let doc_mapper = serde_json::from_str::<DocMapper>(
+            r#"{
+                "field_mappings": [
+                    {"name": "kind", "type": "text", "tokenizer": "raw"},
+                    {"name": "host", "type": "text", "tokenizer": "raw"},
+                    {"name": "title", "type": "text"},
+                    {"name": "count", "type": "u64"},
+                    {"name": "delta", "type": "i64"},
+                    {"name": "fast_only", "type": "u64", "indexed": false, "fast": true},
+                    {"name": "ratio", "type": "f64"},
+                    {"name": "attrs", "type": "json", "tokenizer": "raw"}
+                ],
+                "tag_fields": ["host"]
+            }"#,
+        )
+        .unwrap();
+        assert!(doc_mapper.is_tag_eligible("kind"));
+        assert!(doc_mapper.is_tag_eligible("count"));
+        assert!(doc_mapper.is_tag_eligible("delta"));
+        // Already a tag field.
+        assert!(!doc_mapper.is_tag_eligible("host"));
+        // Tokenized text.
+        assert!(!doc_mapper.is_tag_eligible("title"));
+        // Not indexed.
+        assert!(!doc_mapper.is_tag_eligible("fast_only"));
+        // Unsupported type.
+        assert!(!doc_mapper.is_tag_eligible("ratio"));
+        // JSON field and JSON sub-path.
+        assert!(!doc_mapper.is_tag_eligible("attrs"));
+        assert!(!doc_mapper.is_tag_eligible("attrs.kind"));
+        // Unknown field.
+        assert!(!doc_mapper.is_tag_eligible("unknown"));
     }
 
     #[test]

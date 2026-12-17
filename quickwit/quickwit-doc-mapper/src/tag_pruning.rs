@@ -12,12 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt::Display;
 
-use quickwit_query::query_ast::QueryAst;
+use quickwit_query::query_ast::{
+    BoolQuery, CacheNode, FullTextQuery, PhrasePrefixQuery, QueryAst, QueryAstVisitor, TermQuery,
+    TermSetQuery, WildcardQuery,
+};
 use serde::{Deserialize, Serialize};
 use tantivy::query_grammar::Occur;
+
+/// Maximum number of distinct values a tag field can have within a split. Above it, the split
+/// records no tag for the field and cannot be pruned on it.
+pub const MAX_VALUES_PER_TAG_FIELD: usize = 1000;
 
 /// Returns true if and only if tag is of form `{field_name}:any_value`.
 pub fn match_tag_field_name(field_name: &str, tag: &str) -> bool {
@@ -51,6 +59,220 @@ pub fn extract_tags_from_query(
     }
     let term_filters_ast = simplify_ast(unsimplified)?;
     Some(expand_to_tag_ast(term_filters_ast))
+}
+
+/// A field that is not a tag field, but that would let tag pruning skip splits for a given query
+/// if it were one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagFieldCandidate {
+    /// Name of the field, as it appears in the query.
+    pub field_name: String,
+    /// `None` if the query looks for more values on the field than the limit passed to
+    /// [`tag_field_candidates`]. The filter is then not built.
+    pub filter: Option<TagFieldFilter>,
+}
+
+/// The tag filter a query would produce if a field were its only tag field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TagFieldFilter {
+    /// Predicate over the tags of a split, as sent to the metastore.
+    pub tag_filter_ast: TagFilterAst,
+    /// Values the filter looks for on the field, sorted and deduplicated.
+    pub values: Vec<String>,
+}
+
+/// Returns the fields of a query that would let tag pruning skip splits if they were tag fields.
+///
+/// A field is a candidate if `is_eligible` accepts it and if the query restricted to that field
+/// as its only tag field produces a tag filter. That is the case when the query requires one of
+/// a set of values on the field, through term, term set or full-text clauses. Fields that also
+/// appear in phrase prefix or wildcard clauses are left out: their values are patterns, not
+/// terms, so the split tags cannot be predicted from term lookups.
+///
+/// The filter of a field is extracted from a projection of the query where the term sets keep a
+/// single term for every other field, so that its cost does not depend on the size of the term
+/// sets on other fields. Whether a field can prune only depends on the structure of the query,
+/// which the projection preserves. When the query targets more than `max_values` values on the
+/// field, all the term sets are projected, and the candidate is returned without its filter.
+pub fn tag_field_candidates(
+    query_ast: &QueryAst,
+    is_eligible: impl Fn(&str) -> bool,
+    max_values: usize,
+) -> Vec<TagFieldCandidate> {
+    let mut collector = TagFieldCollector::default();
+    let Ok(()) = collector.visit(query_ast);
+
+    // Projection with one term per field in every term set, shared by the fields with too many
+    // values.
+    let mut skeleton_query_ast_opt: Option<QueryAst> = None;
+    let mut candidates = Vec::new();
+    for (field_name, num_values) in collector.num_values_per_field {
+        if collector.pattern_fields.contains(&field_name) || !is_eligible(&field_name) {
+            continue;
+        }
+        let has_too_many_values = num_values > max_values;
+        let projected_query_ast = if has_too_many_values {
+            skeleton_query_ast_opt
+                .get_or_insert_with(|| project_term_sets(query_ast, None))
+                .clone()
+        } else {
+            project_term_sets(query_ast, Some(&field_name))
+        };
+        let tag_fields = BTreeSet::from([field_name.clone()]);
+        let Some(tag_filter_ast) = extract_tags_from_query(projected_query_ast, Some(&tag_fields))
+        else {
+            continue;
+        };
+        if has_too_many_values {
+            candidates.push(TagFieldCandidate {
+                field_name,
+                filter: None,
+            });
+            continue;
+        }
+        let mut values = BTreeSet::new();
+        collect_tag_values(&tag_filter_ast, &field_name, &mut values);
+        candidates.push(TagFieldCandidate {
+            field_name,
+            filter: Some(TagFieldFilter {
+                tag_filter_ast,
+                values: values.into_iter().collect(),
+            }),
+        });
+    }
+    candidates
+}
+
+/// Copies the parts of the query that tag extraction reads, keeping only the first term of each
+/// field in the term sets, except for `field_to_keep` whose terms are all kept.
+///
+/// The projection gives the same tag filter for `field_to_keep`, and tag filters with the same
+/// structure for the other fields. Boost and cache nodes are replaced by their inner query, which
+/// tag extraction looks through anyway.
+fn project_term_sets(query_ast: &QueryAst, field_to_keep: Option<&str>) -> QueryAst {
+    let project_all = |query_asts: &[QueryAst]| -> Vec<QueryAst> {
+        query_asts
+            .iter()
+            .map(|query_ast| project_term_sets(query_ast, field_to_keep))
+            .collect()
+    };
+    match query_ast {
+        QueryAst::Bool(bool_query) => QueryAst::Bool(BoolQuery {
+            must: project_all(&bool_query.must),
+            must_not: project_all(&bool_query.must_not),
+            should: project_all(&bool_query.should),
+            filter: project_all(&bool_query.filter),
+            minimum_should_match: bool_query.minimum_should_match,
+        }),
+        QueryAst::TermSet(term_set_query) => {
+            let terms_per_field = term_set_query
+                .terms_per_field
+                .iter()
+                .map(|(field_name, terms)| {
+                    let projected_terms: BTreeSet<String> =
+                        if Some(field_name.as_str()) == field_to_keep {
+                            terms.clone()
+                        } else {
+                            terms.iter().take(1).cloned().collect()
+                        };
+                    (field_name.clone(), projected_terms)
+                })
+                .collect();
+            QueryAst::TermSet(TermSetQuery { terms_per_field })
+        }
+        QueryAst::Boost { underlying, .. } => project_term_sets(underlying, field_to_keep),
+        QueryAst::Cache(cache_node) => project_term_sets(&cache_node.inner, field_to_keep),
+        QueryAst::Term(_)
+        | QueryAst::FullText(_)
+        | QueryAst::PhrasePrefix(_)
+        | QueryAst::Range(_)
+        | QueryAst::MatchAll
+        | QueryAst::MatchNone
+        | QueryAst::UserInput(_)
+        | QueryAst::FieldPresence(_)
+        | QueryAst::Wildcard(_)
+        | QueryAst::Regex(_) => query_ast.clone(),
+    }
+}
+
+/// Collects the values of the `{field_name}:{value}` tags whose presence the filter tests.
+fn collect_tag_values(
+    tag_filter_ast: &TagFilterAst,
+    field_name: &str,
+    values: &mut BTreeSet<String>,
+) {
+    match tag_filter_ast {
+        TagFilterAst::And(children) | TagFilterAst::Or(children) => {
+            for child in children {
+                collect_tag_values(child, field_name, values);
+            }
+        }
+        TagFilterAst::Tag { is_present, tag } => {
+            if *is_present && match_tag_field_name(field_name, tag) {
+                values.insert(tag[field_name.len() + 1..].to_string());
+            }
+        }
+    }
+}
+
+/// Lists the fields of a query that tag pruning turns into tags.
+#[derive(Default)]
+struct TagFieldCollector {
+    /// Upper bound of the number of values the query targets on each field.
+    num_values_per_field: BTreeMap<String, usize>,
+    /// Fields targeted by clauses whose value is a pattern rather than a term.
+    pattern_fields: BTreeSet<String>,
+}
+
+impl TagFieldCollector {
+    fn add_values(&mut self, field_name: &str, num_values: usize) {
+        if let Some(count) = self.num_values_per_field.get_mut(field_name) {
+            *count += num_values;
+        } else {
+            self.num_values_per_field
+                .insert(field_name.to_string(), num_values);
+        }
+    }
+}
+
+impl<'a> QueryAstVisitor<'a> for TagFieldCollector {
+    type Err = Infallible;
+
+    fn visit_term(&mut self, term_query: &'a TermQuery) -> Result<(), Infallible> {
+        self.add_values(&term_query.field, 1);
+        Ok(())
+    }
+
+    fn visit_term_set(&mut self, term_set_query: &'a TermSetQuery) -> Result<(), Infallible> {
+        for (field_name, terms) in &term_set_query.terms_per_field {
+            self.add_values(field_name, terms.len());
+        }
+        Ok(())
+    }
+
+    fn visit_full_text(&mut self, full_text_query: &'a FullTextQuery) -> Result<(), Infallible> {
+        self.add_values(&full_text_query.field, 1);
+        Ok(())
+    }
+
+    fn visit_phrase_prefix(
+        &mut self,
+        phrase_prefix_query: &'a PhrasePrefixQuery,
+    ) -> Result<(), Infallible> {
+        self.pattern_fields
+            .insert(phrase_prefix_query.field.clone());
+        Ok(())
+    }
+
+    fn visit_wildcard(&mut self, wildcard_query: &'a WildcardQuery) -> Result<(), Infallible> {
+        self.pattern_fields.insert(wildcard_query.field.clone());
+        Ok(())
+    }
+
+    fn visit_cache_node(&mut self, cache_node: &'a CacheNode) -> Result<(), Infallible> {
+        // Tag extraction looks through cache nodes whatever their state, so do the same.
+        self.visit(&cache_node.inner)
+    }
 }
 
 /// Replaces every `Tag` node whose field is not in `tag_fields` with
@@ -650,5 +872,140 @@ mod test {
         assert!(!super::match_tag_field_name("tagfield", "tag:val"));
         assert!(!super::match_tag_field_name("tagfield", "tagfiele:val"));
         assert!(!super::match_tag_field_name("tagfield", "t:val"));
+    }
+
+    fn tag_field_candidates_helper(
+        user_query: &str,
+        eligible_fields: &[&str],
+        max_values: usize,
+    ) -> Vec<super::TagFieldCandidate> {
+        let query_ast: QueryAst = UserInputQuery {
+            user_text: user_query.to_string(),
+            default_fields: None,
+            default_operator: BooleanOperand::Or,
+            lenient: false,
+        }
+        .into();
+        let parsed_query_ast = query_ast.parse_user_query(&[]).unwrap();
+        super::tag_field_candidates(
+            &parsed_query_ast,
+            |field_name| eligible_fields.contains(&field_name),
+            max_values,
+        )
+    }
+
+    fn candidate_values(candidate: &super::TagFieldCandidate) -> Vec<&str> {
+        candidate
+            .filter
+            .as_ref()
+            .unwrap()
+            .values
+            .iter()
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn test_tag_field_candidates_term() {
+        let candidates =
+            tag_field_candidates_helper("kind:alert AND title:foo", &["kind", "title"], 128);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].field_name, "kind");
+        assert_eq!(candidate_values(&candidates[0]), ["alert"]);
+        let filter = candidates[0].filter.as_ref().unwrap();
+        assert_eq!(filter.tag_filter_ast.to_string(), "(¬kind! ∨ kind:alert)");
+        assert_eq!(candidates[1].field_name, "title");
+        assert_eq!(candidate_values(&candidates[1]), ["foo"]);
+    }
+
+    #[test]
+    fn test_tag_field_candidates_skips_ineligible_fields() {
+        let candidates = tag_field_candidates_helper("kind:alert AND title:foo", &["kind"], 128);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].field_name, "kind");
+    }
+
+    #[test]
+    fn test_tag_field_candidates_skips_fields_that_cannot_prune() {
+        // A disjunction with a clause on another field: the field alone cannot rule out a split.
+        let candidates =
+            tag_field_candidates_helper("kind:alert OR title:foo", &["kind", "title"], 128);
+        assert!(candidates.is_empty());
+        // A negation cannot prune either.
+        let candidates = tag_field_candidates_helper("NOT kind:alert", &["kind"], 128);
+        assert!(candidates.is_empty());
+        // A disjunction on the same field can.
+        let candidates = tag_field_candidates_helper("kind:alert OR kind:event", &["kind"], 128);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidate_values(&candidates[0]), ["alert", "event"]);
+    }
+
+    #[test]
+    fn test_tag_field_candidates_term_set() {
+        let candidates =
+            tag_field_candidates_helper("kind: IN [alert event alert]", &["kind"], 128);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidate_values(&candidates[0]), ["alert", "event"]);
+    }
+
+    #[test]
+    fn test_tag_field_candidates_too_many_values() {
+        let candidates =
+            tag_field_candidates_helper("kind: IN [alert event incident]", &["kind"], 2);
+        assert_eq!(
+            candidates,
+            [super::TagFieldCandidate {
+                field_name: "kind".to_string(),
+                filter: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_tag_field_candidates_too_many_values_cannot_prune() {
+        // The structural check still applies when the filter is not built.
+        let candidates = tag_field_candidates_helper(
+            "kind: IN [alert event incident] OR title:foo",
+            &["kind", "title"],
+            2,
+        );
+        assert!(candidates.is_empty());
+        let candidates =
+            tag_field_candidates_helper("NOT kind: IN [alert event incident]", &["kind"], 2);
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn test_tag_field_candidates_filter_matches_full_query() {
+        // The projection drops the other terms of `host`, but not the filter of `kind`.
+        let hosts: Vec<String> = (0..200).map(|i| format!("host-{i}")).collect();
+        let user_query = format!(
+            "(kind:alert OR kind: IN [event incident]) AND host: IN [{}]",
+            hosts.join(" ")
+        );
+        let candidates = tag_field_candidates_helper(&user_query, &["kind", "host"], 128);
+        assert_eq!(candidates.len(), 2);
+
+        assert_eq!(candidates[0].field_name, "host");
+        assert!(candidates[0].filter.is_none());
+
+        assert_eq!(candidates[1].field_name, "kind");
+        assert_eq!(
+            candidate_values(&candidates[1]),
+            ["alert", "event", "incident"]
+        );
+        assert_eq!(
+            Some(&candidates[1].filter.as_ref().unwrap().tag_filter_ast),
+            extract_tags_from_query_helper(&user_query, Some(&["kind"])).as_ref()
+        );
+    }
+
+    #[test]
+    fn test_tag_field_candidates_skips_pattern_fields() {
+        let candidates = tag_field_candidates_helper("kind:alert AND kind:ev*", &["kind"], 128);
+        assert!(candidates.is_empty());
+        let candidates = tag_field_candidates_helper("kind:alert AND title:fo*", &["kind"], 128);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].field_name, "kind");
     }
 }

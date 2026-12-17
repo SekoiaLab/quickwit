@@ -40,7 +40,7 @@ use tracing::{debug, info, instrument, warn};
 const MAX_VALUES_PER_TAG_FIELD: usize = if cfg!(any(test, feature = "testsuite")) {
     6
 } else {
-    1000
+    quickwit_doc_mapper::tag_pruning::MAX_VALUES_PER_TAG_FIELD
 };
 
 use crate::actors::Uploader;

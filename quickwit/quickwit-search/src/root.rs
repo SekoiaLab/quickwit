@@ -60,7 +60,7 @@ use crate::service::SearcherContext;
 use crate::{
     SearchError, SearchJobPlacer, SearchPlanResponseRest, SearchServiceClient,
     extract_split_and_footer_offsets, list_relevant_splits_with_secondary_time,
-    query_cost_classifier,
+    query_cost_classifier, tag_advisor,
 };
 
 /// Maximum accepted scroll TTL.
@@ -180,6 +180,9 @@ struct RequestMetadata {
     query_ast_resolved: QueryAst,
     indexes_meta_for_leaf_search: IndexesMetasForLeafSearch,
     sort_fields_is_datetime: SortFieldsIsDatetime,
+    /// For each index, the fields that would let tag pruning skip splits if they were tag
+    /// fields. Only computed when the tag field advisor is enabled.
+    tag_advisor_fields_per_index: Vec<(String, Arc<Vec<String>>)>,
 }
 
 /// Validates request against each index's doc mapper and ensures that:
@@ -213,14 +216,17 @@ fn validate_request_and_build_metadata(
     let mut sort_fields_is_datetime: SortFieldsIsDatetime = HashMap::new();
     // Serialized doc mappers of the doc mappings that passed validation, keyed by
     // `doc_mapping_validation_key`.
-    let mut validated_doc_mapper_strs: HashMap<String, String> = HashMap::new();
+    let mut validated_doc_mapper_strs: HashMap<String, (String, Arc<Vec<String>>)> = HashMap::new();
+    let mut tag_advisor_fields_per_index: Vec<(String, Arc<Vec<String>>)> = Vec::new();
 
     for index_metadata in indexes_metadata {
         let doc_mapping = without_doc_mapping_uid(&index_metadata.index_config.doc_mapping);
         let search_settings = &index_metadata.index_config.search_settings;
         let validation_key = doc_mapping_validation_key(&doc_mapping, search_settings)?;
 
-        let doc_mapper_str = match validated_doc_mapper_strs.entry(validation_key) {
+        let (doc_mapper_str, tag_advisor_fields) = match validated_doc_mapper_strs
+            .entry(validation_key)
+        {
             Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => {
                 let doc_mapper = validate_request_against_doc_mapping(
@@ -235,9 +241,23 @@ fn validate_request_and_build_metadata(
                 let doc_mapper_str = serde_json::to_string(&doc_mapper).map_err(|err| {
                     SearchError::Internal(format!("failed to serialize doc mapper. cause: {err}"))
                 })?;
-                entry.insert(doc_mapper_str).clone()
+                let tag_advisor_fields = match &query_ast_resolved_opt {
+                    Some(query_ast_resolved) if tag_advisor::is_enabled() => {
+                        tag_advisor::candidate_field_names(&doc_mapper, query_ast_resolved)
+                    }
+                    _ => Vec::new(),
+                };
+                entry
+                    .insert((doc_mapper_str, Arc::new(tag_advisor_fields)))
+                    .clone()
             }
         };
+        if !tag_advisor_fields.is_empty() {
+            tag_advisor_fields_per_index.push((
+                index_metadata.index_uid.index_id.clone(),
+                tag_advisor_fields,
+            ));
+        }
         let index_metadata_for_leaf_search = IndexMetasForLeafSearch {
             index_uri: index_metadata.index_uri().clone(),
             doc_mapper_str,
@@ -259,6 +279,7 @@ fn validate_request_and_build_metadata(
         query_ast_resolved,
         indexes_meta_for_leaf_search,
         sort_fields_is_datetime,
+        tag_advisor_fields_per_index,
     })
 }
 
@@ -1348,6 +1369,19 @@ async fn plan_splits_for_root_search(
         return Err(SearchError::TooManySplits(format!(
             "Targeted split limit exceeded ({num_targeted_splits}>{max_total_split_searches})"
         )));
+    }
+    // Only count the indexes whose splits are sent to the leaves, as these are the only ones
+    // where the leaves evaluate the candidate fields.
+    if !request_metadata.tag_advisor_fields_per_index.is_empty() {
+        let targeted_index_ids: HashSet<&str> = split_metadatas
+            .iter()
+            .map(|split_metadata| split_metadata.index_uid.index_id.as_str())
+            .collect();
+        for (index_id, field_names) in &request_metadata.tag_advisor_fields_per_index {
+            if targeted_index_ids.contains(index_id.as_str()) {
+                tag_advisor::record_root_query(field_names);
+            }
+        }
     }
 
     Ok((

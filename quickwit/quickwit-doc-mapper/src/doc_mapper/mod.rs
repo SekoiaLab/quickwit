@@ -121,6 +121,25 @@ impl ExactSetAutomaton {
             terms: sorted_bytes,
         })
     }
+
+    /// Returns true if the set contains a term with these serialized value bytes.
+    pub fn contains(&self, serialized_value_bytes: &[u8]) -> bool {
+        self.terms
+            .binary_search_by(|term| term.as_slice().cmp(serialized_value_bytes))
+            .is_ok()
+    }
+
+    /// Returns true if the set contains a term whose serialized value bytes start with `prefix`.
+    pub fn contains_prefix(&self, prefix: &[u8]) -> bool {
+        !self.terms_with_prefix(prefix).is_empty()
+    }
+
+    /// Returns the serialized value bytes of the terms of the set that start with `prefix`.
+    pub fn terms_with_prefix(&self, prefix: &[u8]) -> &[Vec<u8>] {
+        let start = self.terms.partition_point(|term| term.as_slice() < prefix);
+        let len = self.terms[start..].partition_point(|term| term.starts_with(prefix));
+        &self.terms[start..start + len]
+    }
 }
 
 impl TantivyFstAutomaton for ExactSetAutomaton {
@@ -213,6 +232,58 @@ impl WarmupInfo {
             let sub_map = self.automatons_grouped_by_field.entry(field).or_default();
             sub_map.extend(automatons);
         }
+    }
+
+    /// Returns true if warming up fetches the term dictionary block of this exact term, either as
+    /// a single term or as part of a term set.
+    pub fn warms_up_term(&self, term: &Term) -> bool {
+        let field = term.field();
+        if let Some(terms) = self.terms_grouped_by_field.get(&field)
+            && terms.contains_key(term)
+        {
+            return true;
+        }
+        let Some(automatons) = self.automatons_grouped_by_field.get(&field) else {
+            return false;
+        };
+        let serialized_value_bytes = term.serialized_value_bytes();
+        automatons.iter().any(|automaton| match automaton {
+            Automaton::TermSet(term_set) => term_set.contains(serialized_value_bytes),
+            Automaton::Regex(..) | Automaton::JsonNumberWildcard(..) => false,
+        })
+    }
+
+    /// Returns true if warming up fetches the term dictionary block of at least one term of the
+    /// field whose serialized value bytes start with `prefix`, either as a single term or as part
+    /// of a term set.
+    pub fn warms_up_term_with_prefix(&self, field: Field, prefix: &[u8]) -> bool {
+        !self.warmed_up_terms_with_prefix(field, prefix).is_empty()
+    }
+
+    /// Returns the serialized value bytes of the terms of the field that start with `prefix` and
+    /// that warming up looks up, either as a single term or as part of a term set.
+    ///
+    /// Warming up a term fetches the term dictionary block that may hold it, if any: a term that
+    /// sorts after the last block of the dictionary fetches no block.
+    pub fn warmed_up_terms_with_prefix<'a>(&'a self, field: Field, prefix: &[u8]) -> Vec<&'a [u8]> {
+        let mut warmed_up_terms: Vec<&[u8]> = Vec::new();
+        if let Some(terms) = self.terms_grouped_by_field.get(&field) {
+            warmed_up_terms.extend(
+                terms
+                    .keys()
+                    .map(|term| term.serialized_value_bytes())
+                    .filter(|term_bytes| term_bytes.starts_with(prefix)),
+            );
+        }
+        if let Some(automatons) = self.automatons_grouped_by_field.get(&field) {
+            for automaton in automatons {
+                if let Automaton::TermSet(term_set) = automaton {
+                    warmed_up_terms
+                        .extend(term_set.terms_with_prefix(prefix).iter().map(Vec::as_slice));
+                }
+            }
+        }
+        warmed_up_terms
     }
 
     /// Simplify a WarmupInfo, removing some redundant tasks
@@ -805,6 +876,59 @@ mod tests {
         let mut wi_cloned = wi_base.clone();
         wi_cloned.merge(wi_2);
         assert_eq!(wi_cloned, wi_base);
+    }
+
+    #[test]
+    fn test_warms_up_term_with_prefix() {
+        let field = Field::from_field_id(1);
+        let other_field = Field::from_field_id(2);
+        let json_term = |json_path: &str, value: &str| {
+            let mut term = Term::from_field_json_path(field, json_path, false);
+            term.append_type_and_str(value);
+            term
+        };
+        let path_prefix = |json_path: &str| {
+            Term::from_field_json_path(field, json_path, false)
+                .serialized_value_bytes()
+                .to_vec()
+        };
+        let mut warmup_info = WarmupInfo::default();
+        assert!(!warmup_info.warms_up_term_with_prefix(field, &path_prefix("a")));
+
+        warmup_info
+            .terms_grouped_by_field
+            .entry(field)
+            .or_default()
+            .insert(json_term("a", "x"), false);
+        let term_set_terms = [json_term("b", "x"), json_term("d", "y")];
+        let term_set = ExactSetAutomaton::try_from_terms(&term_set_terms).unwrap();
+        warmup_info
+            .automatons_grouped_by_field
+            .entry(field)
+            .or_default()
+            .insert(Automaton::TermSet(term_set));
+
+        assert!(warmup_info.warms_up_term_with_prefix(field, &path_prefix("a")));
+        assert!(warmup_info.warms_up_term_with_prefix(field, &path_prefix("b")));
+        assert!(warmup_info.warms_up_term_with_prefix(field, &path_prefix("d")));
+        // `c` sorts between the terms of the set, and `ab` is a longer path than `a`.
+        assert!(!warmup_info.warms_up_term_with_prefix(field, &path_prefix("c")));
+        assert!(!warmup_info.warms_up_term_with_prefix(field, &path_prefix("ab")));
+        assert!(!warmup_info.warms_up_term_with_prefix(field, &path_prefix("e")));
+        assert!(!warmup_info.warms_up_term_with_prefix(other_field, &path_prefix("a")));
+
+        // The warmed up terms themselves, from single terms and term sets.
+        let warmed_up_terms = |json_path: &str| -> Vec<Vec<u8>> {
+            warmup_info
+                .warmed_up_terms_with_prefix(field, &path_prefix(json_path))
+                .into_iter()
+                .map(<[u8]>::to_vec)
+                .collect()
+        };
+        let term_bytes = |term: Term| term.serialized_value_bytes().to_vec();
+        assert_eq!(warmed_up_terms("a"), [term_bytes(json_term("a", "x"))]);
+        assert_eq!(warmed_up_terms("d"), [term_bytes(json_term("d", "y"))]);
+        assert!(warmed_up_terms("c").is_empty());
     }
 
     #[test]
