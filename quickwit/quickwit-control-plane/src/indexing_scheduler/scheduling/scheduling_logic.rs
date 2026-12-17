@@ -363,12 +363,7 @@ fn attempt_place_unassigned_shards(
             })
             .collect();
         placements.sort();
-        place_unassigned_shards_single_source(
-            source,
-            &placements,
-            problem.num_indexers(),
-            &mut solution,
-        )?;
+        place_unassigned_shards_single_source(source, &placements, problem, &mut solution)?;
     }
     assert_place_unassigned_shards_post_condition(problem, &solution);
     Ok(solution)
@@ -403,12 +398,7 @@ fn place_unassigned_shards_with_affinity(
             })
             .collect();
         placements.sort();
-        let _ = place_unassigned_shards_single_source(
-            source,
-            &placements,
-            problem.num_indexers(),
-            solution,
-        );
+        let _ = place_unassigned_shards_single_source(source, &placements, problem, solution);
     }
 }
 
@@ -503,16 +493,21 @@ struct NotEnoughCapacity;
 fn place_unassigned_shards_single_source(
     source: &Source,
     sorted_candidates: &[PlacementCandidate],
-    num_indexers: usize,
+    problem: &SchedulingProblem,
     solution: &mut SchedulingSolution,
 ) -> Result<(), NotEnoughCapacity> {
+    // `source` only holds the shards that remain to be placed.
     let mut num_shards = source.num_shards;
     // To ensure that merges can keep up, we try not to assign more than 3
     // pipelines per indexer for a source (except if there aren't enough nodes).
     let target_limit_num_shards_per_indexer_per_source =
         3 * MAX_LOAD_PER_PIPELINE.cpu_millis() / source.load_per_shard.get();
+    // The limit is compared to the shards the indexers already hold, so it must be derived from
+    // all the shards of the source, not only from the unassigned ones: the indexers can then
+    // always hold all of them together, and scaling their capacity is enough to place them.
+    let total_num_shards = problem.source_num_shards(source.source_ord);
     let limit_num_shards_per_indexer_per_source = target_limit_num_shards_per_indexer_per_source
-        .max(num_shards.div_ceil(num_indexers as u32));
+        .max(total_num_shards.div_ceil(problem.num_indexers() as u32));
     for PlacementCandidate {
         indexer_ord,
         available_capacity,
@@ -1017,5 +1012,33 @@ mod tests {
         assert_eq!(unfragmented_count, 2);
         // one of the source is fragmented to respect indexer capacities
         assert_eq!(fragmented_count, 1);
+    }
+
+    #[test]
+    fn test_solve_after_indexer_left_with_full_per_source_limit() {
+        // A Kafka source with 9 pipelines was spread 3 per indexer over 3 indexers,
+        // the per-indexer limit for a source at full pipeline load. One indexer left:
+        // its 3 pipelines must go to the 2 remaining indexers, which already run 3 each.
+        let load_per_pipeline = NonZeroU32::new(MAX_LOAD_PER_PIPELINE.cpu_millis()).unwrap();
+        let mut problem =
+            SchedulingProblem::with_indexer_cpu_capacities(vec![mcpu(64_000), mcpu(64_000)]);
+        problem.add_source(9, load_per_pipeline);
+        let mut previous_solution = problem.new_solution();
+        previous_solution.indexer_assignments[0].add_shards(0, 3);
+        previous_solution.indexer_assignments[1].add_shards(0, 3);
+
+        let solution = solve(problem, previous_solution);
+
+        let num_shards_per_indexer = solution
+            .indexer_assignments
+            .iter()
+            .map(|indexer_assignment| indexer_assignment.num_shards(0))
+            .collect_vec();
+        assert_eq!(num_shards_per_indexer.iter().sum::<u32>(), 9);
+        assert!(
+            num_shards_per_indexer
+                .iter()
+                .all(|&num_shards| num_shards <= 5)
+        );
     }
 }

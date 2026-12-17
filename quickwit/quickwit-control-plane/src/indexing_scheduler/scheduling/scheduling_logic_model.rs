@@ -162,6 +162,11 @@ impl SchedulingProblem {
         self.sources[source_ord as usize].load_per_shard
     }
 
+    /// Total number of shards of the source, assigned or not.
+    pub fn source_num_shards(&self, source_ord: SourceOrd) -> u32 {
+        self.sources[source_ord as usize].num_shards
+    }
+
     pub fn num_sources(&self) -> usize {
         self.sources.len()
     }
