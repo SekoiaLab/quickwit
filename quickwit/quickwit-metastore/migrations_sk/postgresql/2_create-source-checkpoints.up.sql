@@ -5,6 +5,11 @@
 -- quickly. The metastore retries the migration on its next start.
 SET LOCAL lock_timeout = '5s';
 
+-- Writes to `indexes` wait until this migration commits, so the time it holds its
+-- lock is bounded too: each statement, the backfill included, is expected to take
+-- about a second at most.
+SET LOCAL statement_timeout = '5s';
+
 -- Lock out every write to `indexes` before doing anything else. The SHARE ROW
 -- EXCLUSIVE lock that `CREATE TABLE` and `CREATE TRIGGER` take below is not enough:
 -- it lets a publish lock its index row with `SELECT ... FOR UPDATE`, then wait for
