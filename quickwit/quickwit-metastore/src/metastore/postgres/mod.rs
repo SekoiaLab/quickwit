@@ -20,6 +20,7 @@ mod migrator;
 mod migrator_sk;
 mod model;
 mod pool;
+mod source_checkpoints;
 mod split_stream;
 mod tags;
 mod utils;

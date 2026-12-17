@@ -160,6 +160,18 @@ impl IndexCheckpoint {
     pub fn is_empty(&self) -> bool {
         self.per_source.is_empty()
     }
+
+    /// Iterates over the checkpoint of every source.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&SourceId, &SourceCheckpoint)> {
+        self.per_source.iter()
+    }
+
+    /// Iterates mutably over the checkpoint of every source.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (&SourceId, &mut SourceCheckpoint)> {
+        self.per_source.iter_mut()
+    }
 }
 
 /// A source checkpoint is a map of the last processed position for every partition.
