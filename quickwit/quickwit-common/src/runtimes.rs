@@ -95,15 +95,32 @@ impl Default for RuntimesConfig {
     }
 }
 
+/// Tokio's default maximum number of threads in a runtime's blocking pool.
+const TOKIO_DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
+
 /// Caps the number of threads of the runtime's blocking pool (used by `spawn_blocking` and
 /// `tokio::fs`) to the value of the `QW_TOKIO_MAX_BLOCKING_THREADS` environment variable. When the
 /// variable is not set, Tokio's default (512) applies.
-pub fn configure_max_blocking_threads(runtime_builder: &mut tokio::runtime::Builder) {
-    if let Some(max_blocking_threads) =
+///
+/// The effective limit is exported as the `tokio_max_blocking_threads` gauge, labeled with
+/// `runtime_label`.
+pub fn configure_max_blocking_threads(
+    runtime_builder: &mut tokio::runtime::Builder,
+    runtime_label: &'static str,
+) {
+    let max_blocking_threads =
         crate::get_from_env_opt::<NonZeroUsize>("QW_TOKIO_MAX_BLOCKING_THREADS", false)
-    {
-        runtime_builder.max_blocking_threads(max_blocking_threads.get());
-    }
+            .map(NonZeroUsize::get)
+            .unwrap_or(TOKIO_DEFAULT_MAX_BLOCKING_THREADS);
+    runtime_builder.max_blocking_threads(max_blocking_threads);
+
+    new_gauge(
+        "tokio_max_blocking_threads",
+        "The maximum number of threads in the runtime's blocking pool.",
+        "runtime",
+        &[("runtime_type", runtime_label)],
+    )
+    .set(max_blocking_threads as i64);
 }
 
 fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
@@ -115,7 +132,7 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     if disable_lifo_slot {
         blocking_runtime_builder.disable_lifo_slot();
     }
-    configure_max_blocking_threads(&mut blocking_runtime_builder);
+    configure_max_blocking_threads(&mut blocking_runtime_builder, "blocking");
     let blocking_runtime = blocking_runtime_builder
         .worker_threads(config.num_threads_blocking)
         .thread_name_fn(|| {
@@ -131,7 +148,7 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     runtimes.insert(RuntimeType::Blocking, blocking_runtime);
 
     let mut non_blocking_runtime_builder = tokio::runtime::Builder::new_multi_thread();
-    configure_max_blocking_threads(&mut non_blocking_runtime_builder);
+    configure_max_blocking_threads(&mut non_blocking_runtime_builder, "non_blocking");
     let non_blocking_runtime = non_blocking_runtime_builder
         .worker_threads(config.num_threads_non_blocking)
         .thread_name_fn(|| {
