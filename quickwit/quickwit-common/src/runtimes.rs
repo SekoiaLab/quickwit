@@ -98,9 +98,11 @@ impl Default for RuntimesConfig {
 /// Tokio's default maximum number of threads in a runtime's blocking pool.
 const TOKIO_DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
 
+const MAX_BLOCKING_THREADS_ENV_KEY: &str = "QW_TOKIO_MAX_BLOCKING_THREADS";
+
 /// Caps the number of threads of the runtime's blocking pool (used by `spawn_blocking` and
 /// `tokio::fs`) to the value of the `QW_TOKIO_MAX_BLOCKING_THREADS` environment variable. When the
-/// variable is not set, Tokio's default (512) applies.
+/// variable is not set or invalid, Tokio's default (512) applies.
 ///
 /// The effective limit is exported as the `tokio_max_blocking_threads` gauge, labeled with
 /// `runtime_label`.
@@ -108,10 +110,22 @@ pub fn configure_max_blocking_threads(
     runtime_builder: &mut tokio::runtime::Builder,
     runtime_label: &'static str,
 ) {
-    let max_blocking_threads =
-        crate::get_from_env_opt::<NonZeroUsize>("QW_TOKIO_MAX_BLOCKING_THREADS", false)
-            .map(NonZeroUsize::get)
-            .unwrap_or(TOKIO_DEFAULT_MAX_BLOCKING_THREADS);
+    let max_blocking_threads_opt =
+        crate::get_from_env_opt::<NonZeroUsize>(MAX_BLOCKING_THREADS_ENV_KEY, false);
+    if max_blocking_threads_opt.is_none()
+        && let Ok(invalid_value) = std::env::var(MAX_BLOCKING_THREADS_ENV_KEY)
+    {
+        // The main runtime is built before logging is initialized, so the error logged by
+        // `get_from_env_opt` would be dropped.
+        eprintln!(
+            "invalid value `{invalid_value}` for environment variable \
+             `{MAX_BLOCKING_THREADS_ENV_KEY}`: expected a positive integer, using Tokio's default \
+             ({TOKIO_DEFAULT_MAX_BLOCKING_THREADS})"
+        );
+    }
+    let max_blocking_threads = max_blocking_threads_opt
+        .map(NonZeroUsize::get)
+        .unwrap_or(TOKIO_DEFAULT_MAX_BLOCKING_THREADS);
     runtime_builder.max_blocking_threads(max_blocking_threads);
 
     new_gauge(
