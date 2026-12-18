@@ -44,7 +44,7 @@ fn main() -> anyhow::Result<()> {
     let main_runtime_num_threads: usize = get_main_runtime_num_threads();
     let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
     configure_s3_task_poll_attribution(&mut runtime_builder);
-    configure_max_blocking_threads(&mut runtime_builder, "main");
+    let max_blocking_threads = configure_max_blocking_threads(&mut runtime_builder);
     let rt = runtime_builder
         .enable_all()
         .on_thread_unpark(busy_detector::thread_unpark)
@@ -54,7 +54,7 @@ fn main() -> anyhow::Result<()> {
         .build()
         .context("failed to start main Tokio runtime")?;
 
-    scrape_tokio_runtime_metrics(rt.handle(), "main");
+    scrape_tokio_runtime_metrics(rt.handle(), "main", max_blocking_threads);
 
     rt.block_on(main_impl())
 }
