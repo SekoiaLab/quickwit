@@ -62,7 +62,9 @@ use super::error::convert_sqlx_err;
 use super::migrator::run_migrations;
 use super::model::{PgDeleteTask, PgIndex, PgIndexTemplate, PgShard, PgSplit, Splits};
 use super::pool::TrackedPool;
-use super::source_checkpoints::{load_source_checkpoints, sync_source_checkpoints};
+use super::source_checkpoints::{
+    index_metadata_json, load_source_checkpoints, sync_source_checkpoints,
+};
 use super::split_stream::SplitStream;
 use super::utils::{append_query_filters_and_order_by, establish_connection};
 use super::{
@@ -353,7 +355,7 @@ where
     if let MutationOccurred::No(()) = mutate_fn(&mut index_metadata)? {
         return Ok(index_metadata);
     }
-    let index_metadata_json = serde_utils::to_json_str(&index_metadata)?;
+    let index_metadata_json = index_metadata_json(&index_metadata)?;
 
     let update_index_res = sqlx::query(
         r#"
@@ -406,7 +408,7 @@ impl MetastoreService for PostgresqlMetastore {
         for source_config in source_configs {
             index_metadata.add_source(source_config)?;
         }
-        let index_metadata_json = serde_utils::to_json_str(&index_metadata)?;
+        let index_metadata_json = index_metadata_json(&index_metadata)?;
 
         sqlx::query(
             "INSERT INTO indexes (index_uid, index_id, index_metadata_json) VALUES ($1, $2, $3)",
@@ -753,6 +755,7 @@ impl MetastoreService for PostgresqlMetastore {
                 }));
             }
             let mut index_checkpoint_updated = false;
+            let mut source_checkpoint_added = false;
             if let Some(checkpoint_delta) = checkpoint_delta_opt {
                 let source_id = checkpoint_delta.source_id.clone();
                 let source = index_metadata.sources.get(&source_id).ok_or_else(|| {
@@ -779,6 +782,10 @@ impl MetastoreService for PostgresqlMetastore {
                     )
                     .await?;
                 } else {
+                    source_checkpoint_added = index_metadata
+                        .checkpoint
+                        .source_checkpoint(&source_id)
+                        .is_none();
                     index_checkpoint_updated = index_metadata
                         .checkpoint
                         .try_apply_delta(checkpoint_delta)
@@ -792,8 +799,9 @@ impl MetastoreService for PostgresqlMetastore {
                         })?;
                 }
             }
-            let index_metadata_json = serde_utils::to_json_str(&index_metadata)?;
-
+            // The index metadata is not rewritten: the checkpoint positions live in the
+            // `source_checkpoints` table, synced below. The index row stays locked until
+            // the transaction commits, which serializes the publishes of an index.
             const PUBLISH_SPLITS_QUERY: &str = r#"
             -- Select the splits to update, regardless of their state.
             -- The left join make it possible to identify the splits that do not exist.
@@ -801,34 +809,20 @@ impl MetastoreService for PostgresqlMetastore {
                 SELECT input_splits.split_id, input_splits.expected_split_state, splits.actual_split_state
                 FROM (
                     SELECT split_id, 'Staged' AS expected_split_state
-                    FROM UNNEST($3) AS staged_splits(split_id)
+                    FROM UNNEST($2) AS staged_splits(split_id)
                     UNION
                     SELECT split_id, 'Published' AS expected_split_state
-                    FROM UNNEST($4) AS published_splits(split_id)
+                    FROM UNNEST($3) AS published_splits(split_id)
                 ) input_splits
                 LEFT JOIN (
                     SELECT split_id, split_state AS actual_split_state
                     FROM splits
                     WHERE
                         index_uid = $1
-                        AND (split_id = ANY($3) OR split_id = ANY($4))
+                        AND (split_id = ANY($2) OR split_id = ANY($3))
                     FOR UPDATE
                     ) AS splits
                 USING (split_id)
-            ),
-            -- Update the index metadata with the new checkpoint.
-            updated_index_metadata AS (
-                UPDATE indexes
-                SET
-                    index_metadata_json = $2
-                WHERE
-                    index_uid = $1
-                    AND NOT EXISTS (
-                        SELECT 1
-                        FROM input_splits
-                        WHERE
-                            actual_split_state != expected_split_state
-                        )
             ),
             -- Publish the staged splits and mark the published splits for deletion.
             updated_splits AS (
@@ -869,7 +863,6 @@ impl MetastoreService for PostgresqlMetastore {
             ): (i64, i64, Vec<String>, Vec<String>, Vec<String>) =
                 sqlx::query_as(PUBLISH_SPLITS_QUERY)
                     .bind(&index_uid)
-                    .bind(index_metadata_json)
                     .bind(staged_split_ids)
                     .bind(replaced_split_ids)
                     .fetch_one(tx.as_mut())
@@ -897,6 +890,15 @@ impl MetastoreService for PostgresqlMetastore {
             }
             if index_checkpoint_updated {
                 sync_source_checkpoints(tx.as_mut(), &index_uid, &index_metadata.checkpoint)
+                    .await?;
+            }
+            // A delta can give a checkpoint back to a source that had none (after a reset):
+            // the metadata must then record that the source has one.
+            if source_checkpoint_added && index_checkpoint_updated {
+                sqlx::query("UPDATE indexes SET index_metadata_json = $1 WHERE index_uid = $2")
+                    .bind(index_metadata_json(&index_metadata)?)
+                    .bind(&index_uid)
+                    .execute(tx.as_mut())
                     .await?;
             }
             info!(
@@ -2363,7 +2365,7 @@ mod tests {
         use quickwit_common::rand::append_random_suffix;
         use quickwit_config::{IndexConfig, SourceConfig, SourceInputFormat, SourceParams};
         use quickwit_proto::metastore::{
-            AddSourceRequest, DeleteIndexRequest, ResetSourceCheckpointRequest,
+            AddSourceRequest, DeleteIndexRequest, ResetSourceCheckpointRequest, ToggleSourceRequest,
         };
         use quickwit_proto::types::Position;
         use sqlx::types::time::PrimitiveDateTime;
@@ -2438,23 +2440,23 @@ mod tests {
             }
         }
 
-        async fn set_sync_triggers_enabled(metastore: &PostgresqlMetastore, enabled: bool) {
-            let action = if enabled { "ENABLE" } else { "DISABLE" };
-            for trigger in [
-                "sync_source_checkpoints_on_insert",
-                "sync_source_checkpoints_on_update",
-            ] {
-                sqlx::query(&format!("ALTER TABLE indexes {action} TRIGGER {trigger}"))
-                    .execute(&metastore.connection_pool)
-                    .await
-                    .unwrap();
-            }
+        /// The `checkpoint` field of the stored metadata JSON, and the version of its row.
+        async fn stored_metadata_checkpoint(
+            metastore: &PostgresqlMetastore,
+            index_uid: &IndexUid,
+        ) -> (serde_json::Value, String) {
+            let (checkpoint_json, row_version): (String, String) = sqlx::query_as(
+                "SELECT (index_metadata_json::JSONB -> 'checkpoint')::TEXT, xmin::TEXT FROM \
+                 indexes WHERE index_uid = $1",
+            )
+            .bind(index_uid.to_string())
+            .fetch_one(&metastore.connection_pool)
+            .await
+            .unwrap();
+            (serde_json::from_str(&checkpoint_json).unwrap(), row_version)
         }
 
         let mut metastore = PostgresqlMetastore::default_for_test().await;
-        // The metastore keeps the table in sync by itself: it must not rely on the triggers,
-        // which are dropped once no metastore version needs them.
-        set_sync_triggers_enabled(&metastore, false).await;
 
         let index_id = append_random_suffix("test-source-checkpoints");
         let index_config = IndexConfig::for_test(&index_id, &format!("ram:///indexes/{index_id}"));
@@ -2484,6 +2486,12 @@ mod tests {
             .unwrap();
         // A source without any partition yet has no rows.
         assert!(stored_checkpoints(&metastore, &index_uid).await.is_empty());
+        let (metadata_checkpoint, row_version) =
+            stored_metadata_checkpoint(&metastore, &index_uid).await;
+        assert_eq!(
+            metadata_checkpoint,
+            serde_json::json!({ "test-source": {} })
+        );
 
         let delta = checkpoint_delta(
             source_id,
@@ -2493,6 +2501,11 @@ mod tests {
             ],
         );
         publish_split(&mut metastore, &index_uid, "split-1", delta).await;
+        // Publishing does not rewrite the index metadata.
+        assert_eq!(
+            stored_metadata_checkpoint(&metastore, &index_uid).await,
+            (serde_json::json!({ "test-source": {} }), row_version)
+        );
         let checkpoints = stored_checkpoints(&metastore, &index_uid).await;
         let positions: Vec<(&str, &str, &str)> = checkpoints
             .iter()
@@ -2520,12 +2533,22 @@ mod tests {
         assert_eq!(checkpoints[1].2, "00000000000000000020");
         assert_eq!(checkpoints[1].3, partition_1_timestamp);
 
-        // Reads and checkpoint deltas use the positions of the table.
+        // Reads and checkpoint deltas use the positions of the table, not those a previous
+        // metastore version writes to the JSON too.
         sqlx::query(
             "UPDATE source_checkpoints SET position = $1 WHERE index_uid = $2 AND partition_id = \
              '1'",
         )
         .bind(Position::offset(50u64).to_string())
+        .bind(index_uid.to_string())
+        .execute(&metastore.connection_pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE indexes SET index_metadata_json = JSONB_SET(index_metadata_json::JSONB, \
+             '{checkpoint,test-source}', '{\"0\": \"00000000000000000099\", \"1\": \
+             \"00000000000000000099\"}')::TEXT WHERE index_uid = $1",
+        )
         .bind(index_uid.to_string())
         .execute(&metastore.connection_pool)
         .await
@@ -2565,7 +2588,22 @@ mod tests {
         assert_eq!(checkpoints[0].2, "00000000000000000030");
         assert_eq!(checkpoints[1].2, "00000000000000000060");
 
-        // Resetting the source deletes its rows.
+        // Rewriting the metadata leaves each source with an empty checkpoint in the JSON.
+        metastore
+            .toggle_source(ToggleSourceRequest {
+                index_uid: Some(index_uid.clone()),
+                source_id: source_id.to_string(),
+                enable: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stored_metadata_checkpoint(&metastore, &index_uid).await.0,
+            serde_json::json!({ "test-source": {} })
+        );
+        assert_eq!(stored_checkpoints(&metastore, &index_uid).await.len(), 2);
+
+        // Resetting the source deletes its rows and its key in the JSON.
         metastore
             .reset_source_checkpoint(ResetSourceCheckpointRequest {
                 index_uid: Some(index_uid.clone()),
@@ -2574,14 +2612,38 @@ mod tests {
             .await
             .unwrap();
         assert!(stored_checkpoints(&metastore, &index_uid).await.is_empty());
+        assert_eq!(
+            stored_metadata_checkpoint(&metastore, &index_uid).await.0,
+            serde_json::json!({})
+        );
 
-        // Deleting the index deletes its rows.
+        // A publish that gives the source a checkpoint again records it in the JSON.
         let delta = checkpoint_delta(
             source_id,
             &[("0", Position::Beginning, Position::offset(5u64))],
         );
         publish_split(&mut metastore, &index_uid, "split-4", delta).await;
         assert_eq!(stored_checkpoints(&metastore, &index_uid).await.len(), 1);
+        assert_eq!(
+            stored_metadata_checkpoint(&metastore, &index_uid).await.0,
+            serde_json::json!({ "test-source": {} })
+        );
+        let index_metadata = metastore
+            .index_metadata(IndexMetadataRequest::for_index_uid(index_uid.clone()))
+            .await
+            .unwrap()
+            .deserialize_index_metadata()
+            .unwrap();
+        assert_eq!(
+            index_metadata
+                .checkpoint
+                .source_checkpoint(source_id)
+                .unwrap()
+                .position_for_partition(&PartitionId::from("0")),
+            Some(&Position::offset(5u64))
+        );
+
+        // Deleting the index deletes its rows.
         metastore
             .delete_index(DeleteIndexRequest {
                 index_uid: Some(index_uid.clone()),
@@ -2589,8 +2651,6 @@ mod tests {
             .await
             .unwrap();
         assert!(stored_checkpoints(&metastore, &index_uid).await.is_empty());
-
-        set_sync_triggers_enabled(&metastore, true).await;
     }
 
     #[tokio::test]
