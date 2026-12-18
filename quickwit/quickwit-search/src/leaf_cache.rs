@@ -427,6 +427,7 @@ mod tests {
             }],
             resource_stats: None,
             splits_by_outcome: None,
+            storage_download_stats: None,
         };
 
         assert!(cache.get(split_1.clone(), query_1.clone()).is_none());
@@ -560,6 +561,7 @@ mod tests {
             }],
             resource_stats: Some(ResourceStats::default()),
             splits_by_outcome: None,
+            storage_download_stats: None,
         };
 
         // for split_1, 1 and 1bis cover different timestamp ranges

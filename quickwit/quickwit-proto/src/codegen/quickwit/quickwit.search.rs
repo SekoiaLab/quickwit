@@ -240,6 +240,9 @@ pub struct SearchResponse {
     /// Statistics on the split outcomes
     #[prost(message, optional, tag = "10")]
     pub splits_by_outcome: ::core::option::Option<SplitsByOutcome>,
+    /// Object storage reads issued by the leaf searches of this request.
+    #[prost(message, optional, tag = "11")]
+    pub storage_download_stats: ::core::option::Option<StorageDownloadStats>,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -311,6 +314,18 @@ pub struct SplitsByOutcome {
     /// Cancelled during CPU processing (error or timeout)
     #[prost(uint64, tag = "9")]
     pub cancel_cpu: u64,
+}
+/// Reads that reached the object storage, below every cache layer.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StorageDownloadStats {
+    /// Bytes downloaded by successful reads.
+    #[prost(uint64, tag = "1")]
+    pub download_num_bytes: u64,
+    /// Read requests started, including failed ones.
+    /// Retries performed by the storage client itself are not counted.
+    #[prost(uint64, tag = "2")]
+    pub download_num_requests: u64,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -503,6 +518,9 @@ pub struct LeafSearchResponse {
     /// Split outcome counters for all splits targeted by this leaf request.
     #[prost(message, optional, tag = "9")]
     pub splits_by_outcome: ::core::option::Option<SplitsByOutcome>,
+    /// Object storage reads issued for all splits targeted by this leaf request.
+    #[prost(message, optional, tag = "10")]
+    pub storage_download_stats: ::core::option::Option<StorageDownloadStats>,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
