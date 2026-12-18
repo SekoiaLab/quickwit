@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -94,6 +95,17 @@ impl Default for RuntimesConfig {
     }
 }
 
+/// Caps the number of threads of the runtime's blocking pool (used by `spawn_blocking` and
+/// `tokio::fs`) to the value of the `QW_TOKIO_MAX_BLOCKING_THREADS` environment variable. When the
+/// variable is not set, Tokio's default (512) applies.
+pub fn configure_max_blocking_threads(runtime_builder: &mut tokio::runtime::Builder) {
+    if let Some(max_blocking_threads) =
+        crate::get_from_env_opt::<NonZeroUsize>("QW_TOKIO_MAX_BLOCKING_THREADS", false)
+    {
+        runtime_builder.max_blocking_threads(max_blocking_threads.get());
+    }
+}
+
 fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     let mut runtimes = HashMap::with_capacity(2);
 
@@ -103,6 +115,7 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     if disable_lifo_slot {
         blocking_runtime_builder.disable_lifo_slot();
     }
+    configure_max_blocking_threads(&mut blocking_runtime_builder);
     let blocking_runtime = blocking_runtime_builder
         .worker_threads(config.num_threads_blocking)
         .thread_name_fn(|| {
@@ -117,7 +130,9 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     scrape_tokio_runtime_metrics(blocking_runtime.handle(), "blocking");
     runtimes.insert(RuntimeType::Blocking, blocking_runtime);
 
-    let non_blocking_runtime = tokio::runtime::Builder::new_multi_thread()
+    let mut non_blocking_runtime_builder = tokio::runtime::Builder::new_multi_thread();
+    configure_max_blocking_threads(&mut non_blocking_runtime_builder);
+    let non_blocking_runtime = non_blocking_runtime_builder
         .worker_threads(config.num_threads_non_blocking)
         .thread_name_fn(|| {
             static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
