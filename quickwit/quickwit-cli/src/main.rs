@@ -15,6 +15,7 @@
 #![recursion_limit = "256"]
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use anyhow::Context;
 use colored::Colorize;
@@ -23,6 +24,7 @@ use quickwit_cli::cli::{CliCommand, build_cli};
 #[cfg(feature = "jemalloc")]
 use quickwit_cli::jemalloc::start_jemalloc_metrics_loop;
 use quickwit_cli::logger::setup_logging_and_tracing;
+use quickwit_cli::metrics::CLI_METRICS;
 use quickwit_cli::{busy_detector, install_default_crypto_ring_provider};
 use quickwit_common::runtimes::scrape_tokio_runtime_metrics;
 use quickwit_common::slow_poll::configure_s3_task_poll_attribution;
@@ -33,15 +35,30 @@ use tracing::error;
 /// QW_RUNTIME_NUM_THREADS environment variable.
 fn get_main_runtime_num_threads() -> usize {
     let default_num_runtime_threads: usize = quickwit_common::num_cpus().div_ceil(3);
-    quickwit_common::get_from_env(
+    quickwit_common::get_from_env_before_logging(
         "QW_TOKIO_RUNTIME_NUM_THREADS",
         default_num_runtime_threads,
-        false,
     )
+}
+
+/// The blocking pool of the main tokio runtime (`spawn_blocking`, `tokio::fs`) takes up to 512
+/// threads by default (Tokio's default), and can be overridden by the
+/// QW_TOKIO_MAX_BLOCKING_THREADS environment variable. Each Kafka source holds one of these
+/// threads for its whole life.
+fn get_main_runtime_max_blocking_threads() -> usize {
+    quickwit_common::get_from_env_before_logging(
+        "QW_TOKIO_MAX_BLOCKING_THREADS",
+        NonZeroUsize::new(512).unwrap(),
+    )
+    .get()
 }
 
 fn main() -> anyhow::Result<()> {
     let main_runtime_num_threads: usize = get_main_runtime_num_threads();
+    let main_runtime_max_blocking_threads = get_main_runtime_max_blocking_threads();
+    CLI_METRICS
+        .tokio_max_blocking_threads
+        .set(main_runtime_max_blocking_threads as i64);
     let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
     configure_s3_task_poll_attribution(&mut runtime_builder);
     let rt = runtime_builder
@@ -50,6 +67,7 @@ fn main() -> anyhow::Result<()> {
         .on_thread_park(busy_detector::thread_park)
         .thread_name("main_runtime_thread")
         .worker_threads(main_runtime_num_threads)
+        .max_blocking_threads(main_runtime_max_blocking_threads)
         .build()
         .context("failed to start main Tokio runtime")?;
 
