@@ -13,8 +13,6 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -96,20 +94,6 @@ impl Default for RuntimesConfig {
     }
 }
 
-/// Maximum number of threads in the blocking pool (used by `spawn_blocking` and `tokio::fs`) of
-/// each Tokio runtime. Defaults to Tokio's default.
-static MAX_BLOCKING_THREADS: LazyLock<NonZeroUsize> = LazyLock::new(|| {
-    crate::get_from_env_before_logging(
-        "QW_TOKIO_MAX_BLOCKING_THREADS",
-        NonZeroUsize::new(512).unwrap(),
-    )
-});
-
-/// Caps the runtime's blocking pool to `QW_TOKIO_MAX_BLOCKING_THREADS`.
-pub fn configure_max_blocking_threads(runtime_builder: &mut tokio::runtime::Builder) {
-    runtime_builder.max_blocking_threads(MAX_BLOCKING_THREADS.get());
-}
-
 fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     let mut runtimes = HashMap::with_capacity(2);
 
@@ -119,7 +103,6 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     if disable_lifo_slot {
         blocking_runtime_builder.disable_lifo_slot();
     }
-    configure_max_blocking_threads(&mut blocking_runtime_builder);
     let blocking_runtime = blocking_runtime_builder
         .worker_threads(config.num_threads_blocking)
         .thread_name_fn(|| {
@@ -134,9 +117,7 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     scrape_tokio_runtime_metrics(blocking_runtime.handle(), "blocking");
     runtimes.insert(RuntimeType::Blocking, blocking_runtime);
 
-    let mut non_blocking_runtime_builder = tokio::runtime::Builder::new_multi_thread();
-    configure_max_blocking_threads(&mut non_blocking_runtime_builder);
-    let non_blocking_runtime = non_blocking_runtime_builder
+    let non_blocking_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(config.num_threads_non_blocking)
         .thread_name_fn(|| {
             static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
@@ -202,14 +183,6 @@ struct PrometheusRuntimeMetrics {
 
 impl PrometheusRuntimeMetrics {
     pub fn new(label: &'static str) -> Self {
-        // Tokio does not expose the limit, so it is read from the setting.
-        new_gauge(
-            "tokio_max_blocking_threads",
-            "The maximum number of threads in the runtime's blocking pool.",
-            "runtime",
-            &[("runtime_type", label)],
-        )
-        .set(MAX_BLOCKING_THREADS.get() as i64);
         Self {
             scheduled_tasks: new_gauge(
                 "tokio_scheduled_tasks",
