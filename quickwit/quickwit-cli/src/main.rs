@@ -33,10 +33,9 @@ use tracing::error;
 /// QW_RUNTIME_NUM_THREADS environment variable.
 fn get_main_runtime_num_threads() -> usize {
     let default_num_runtime_threads: usize = quickwit_common::num_cpus().div_ceil(3);
-    quickwit_common::get_from_env(
+    quickwit_common::get_from_env_before_logging(
         "QW_TOKIO_RUNTIME_NUM_THREADS",
         default_num_runtime_threads,
-        false,
     )
 }
 
@@ -44,7 +43,7 @@ fn main() -> anyhow::Result<()> {
     let main_runtime_num_threads: usize = get_main_runtime_num_threads();
     let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
     configure_s3_task_poll_attribution(&mut runtime_builder);
-    let max_blocking_threads = configure_max_blocking_threads(&mut runtime_builder);
+    configure_max_blocking_threads(&mut runtime_builder);
     let rt = runtime_builder
         .enable_all()
         .on_thread_unpark(busy_detector::thread_unpark)
@@ -54,7 +53,7 @@ fn main() -> anyhow::Result<()> {
         .build()
         .context("failed to start main Tokio runtime")?;
 
-    scrape_tokio_runtime_metrics(rt.handle(), "main", max_blocking_threads);
+    scrape_tokio_runtime_metrics(rt.handle(), "main");
 
     rt.block_on(main_impl())
 }

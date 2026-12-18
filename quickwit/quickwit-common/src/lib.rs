@@ -130,6 +130,24 @@ pub fn get_from_env<T: FromStr + Debug>(key: &str, default_value: T, sensitive: 
     }
 }
 
+/// Same as [`get_from_env`], for settings read before logging is initialized: an invalid value is
+/// reported on stderr, since a log line would be dropped.
+pub fn get_from_env_before_logging<T: FromStr>(key: &str, default_value: T) -> T {
+    let Ok(value_str) = std::env::var(key) else {
+        return default_value;
+    };
+    match value_str.parse() {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!(
+                "failed to parse environment variable `{key}` value `{value_str}`, using the \
+                 default value"
+            );
+            default_value
+        }
+    }
+}
+
 pub fn get_from_env_opt<T: FromStr + Debug>(key: &str, sensitive: bool) -> Option<T> {
     get_from_env_opt_aux(key, |val_str| val_str.parse().ok(), sensitive)
 }

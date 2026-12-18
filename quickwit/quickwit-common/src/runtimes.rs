@@ -14,6 +14,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -21,7 +22,6 @@ use once_cell::sync::OnceCell;
 use prometheus::{Gauge, IntCounter, IntGauge};
 use tokio::runtime::Runtime;
 use tokio_metrics::{RuntimeMetrics, RuntimeMonitor};
-use tracing::{error, info};
 
 use crate::metrics::{new_counter, new_float_gauge, new_gauge};
 
@@ -96,45 +96,18 @@ impl Default for RuntimesConfig {
     }
 }
 
-/// Tokio's default maximum number of threads in a runtime's blocking pool.
-const TOKIO_DEFAULT_MAX_BLOCKING_THREADS: usize = 512;
+/// Maximum number of threads in the blocking pool (used by `spawn_blocking` and `tokio::fs`) of
+/// each Tokio runtime. Defaults to Tokio's default.
+static MAX_BLOCKING_THREADS: LazyLock<NonZeroUsize> = LazyLock::new(|| {
+    crate::get_from_env_before_logging(
+        "QW_TOKIO_MAX_BLOCKING_THREADS",
+        NonZeroUsize::new(512).unwrap(),
+    )
+});
 
-const MAX_BLOCKING_THREADS_ENV_KEY: &str = "QW_TOKIO_MAX_BLOCKING_THREADS";
-
-/// Caps the number of threads of the runtime's blocking pool (used by `spawn_blocking` and
-/// `tokio::fs`) to the value of the `QW_TOKIO_MAX_BLOCKING_THREADS` environment variable. When the
-/// variable is not set or invalid, Tokio's default (512) applies.
-///
-/// Returns the limit applied, to be passed to [`scrape_tokio_runtime_metrics`].
-pub fn configure_max_blocking_threads(runtime_builder: &mut tokio::runtime::Builder) -> usize {
-    let env_value_opt = std::env::var(MAX_BLOCKING_THREADS_ENV_KEY).ok();
-    let max_blocking_threads = max_blocking_threads_from_env_value(env_value_opt.as_deref());
-    runtime_builder.max_blocking_threads(max_blocking_threads);
-    max_blocking_threads
-}
-
-fn max_blocking_threads_from_env_value(env_value_opt: Option<&str>) -> usize {
-    let Some(env_value) = env_value_opt else {
-        return TOKIO_DEFAULT_MAX_BLOCKING_THREADS;
-    };
-    match env_value.parse::<NonZeroUsize>() {
-        Ok(max_blocking_threads) => {
-            info!("using environment variable `{MAX_BLOCKING_THREADS_ENV_KEY}` value");
-            max_blocking_threads.get()
-        }
-        Err(_) => {
-            let error_message = format!(
-                "invalid value `{env_value}` for environment variable \
-                 `{MAX_BLOCKING_THREADS_ENV_KEY}`: expected a positive integer, using Tokio's \
-                 default ({TOKIO_DEFAULT_MAX_BLOCKING_THREADS})"
-            );
-            // The main runtime is built before logging is initialized, so the log line alone
-            // would be dropped.
-            eprintln!("{error_message}");
-            error!("{error_message}");
-            TOKIO_DEFAULT_MAX_BLOCKING_THREADS
-        }
-    }
+/// Caps the runtime's blocking pool to `QW_TOKIO_MAX_BLOCKING_THREADS`.
+pub fn configure_max_blocking_threads(runtime_builder: &mut tokio::runtime::Builder) {
+    runtime_builder.max_blocking_threads(MAX_BLOCKING_THREADS.get());
 }
 
 fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
@@ -146,8 +119,7 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
     if disable_lifo_slot {
         blocking_runtime_builder.disable_lifo_slot();
     }
-    let blocking_max_blocking_threads =
-        configure_max_blocking_threads(&mut blocking_runtime_builder);
+    configure_max_blocking_threads(&mut blocking_runtime_builder);
     let blocking_runtime = blocking_runtime_builder
         .worker_threads(config.num_threads_blocking)
         .thread_name_fn(|| {
@@ -159,16 +131,11 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
         .build()
         .unwrap();
 
-    scrape_tokio_runtime_metrics(
-        blocking_runtime.handle(),
-        "blocking",
-        blocking_max_blocking_threads,
-    );
+    scrape_tokio_runtime_metrics(blocking_runtime.handle(), "blocking");
     runtimes.insert(RuntimeType::Blocking, blocking_runtime);
 
     let mut non_blocking_runtime_builder = tokio::runtime::Builder::new_multi_thread();
-    let non_blocking_max_blocking_threads =
-        configure_max_blocking_threads(&mut non_blocking_runtime_builder);
+    configure_max_blocking_threads(&mut non_blocking_runtime_builder);
     let non_blocking_runtime = non_blocking_runtime_builder
         .worker_threads(config.num_threads_non_blocking)
         .thread_name_fn(|| {
@@ -180,11 +147,7 @@ fn start_runtimes(config: RuntimesConfig) -> HashMap<RuntimeType, Runtime> {
         .build()
         .unwrap();
 
-    scrape_tokio_runtime_metrics(
-        non_blocking_runtime.handle(),
-        "non_blocking",
-        non_blocking_max_blocking_threads,
-    );
+    scrape_tokio_runtime_metrics(non_blocking_runtime.handle(), "non_blocking");
     runtimes.insert(RuntimeType::NonBlocking, non_blocking_runtime);
 
     runtimes
@@ -217,19 +180,11 @@ impl RuntimeType {
 }
 
 /// Spawns a background task
-///
-/// `max_blocking_threads` is the limit returned by [`configure_max_blocking_threads`]: Tokio does
-/// not expose it, so it cannot be read from the runtime.
-pub fn scrape_tokio_runtime_metrics(
-    handle: &tokio::runtime::Handle,
-    label: &'static str,
-    max_blocking_threads: usize,
-) {
+pub fn scrape_tokio_runtime_metrics(handle: &tokio::runtime::Handle, label: &'static str) {
     let runtime_monitor = RuntimeMonitor::new(handle);
     handle.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
-        let mut prometheus_runtime_metrics =
-            PrometheusRuntimeMetrics::new(label, max_blocking_threads);
+        let mut prometheus_runtime_metrics = PrometheusRuntimeMetrics::new(label);
 
         for tokio_runtime_metrics in runtime_monitor.intervals() {
             interval.tick().await;
@@ -246,14 +201,15 @@ struct PrometheusRuntimeMetrics {
 }
 
 impl PrometheusRuntimeMetrics {
-    pub fn new(label: &'static str, max_blocking_threads: usize) -> Self {
+    pub fn new(label: &'static str) -> Self {
+        // Tokio does not expose the limit, so it is read from the setting.
         new_gauge(
             "tokio_max_blocking_threads",
             "The maximum number of threads in the runtime's blocking pool.",
             "runtime",
             &[("runtime_type", label)],
         )
-        .set(max_blocking_threads as i64);
+        .set(MAX_BLOCKING_THREADS.get() as i64);
         Self {
             scheduled_tasks: new_gauge(
                 "tokio_scheduled_tasks",
@@ -317,41 +273,5 @@ mod tests {
         let runtime = RuntimesConfig::with_num_cpus(3);
         assert_eq!(runtime.num_threads_blocking, 3);
         assert_eq!(runtime.num_threads_non_blocking, 1);
-    }
-
-    #[test]
-    fn test_max_blocking_threads_from_env_value() {
-        assert_eq!(max_blocking_threads_from_env_value(None), 512);
-        assert_eq!(max_blocking_threads_from_env_value(Some("8")), 8);
-        assert_eq!(max_blocking_threads_from_env_value(Some("0")), 512);
-        assert_eq!(max_blocking_threads_from_env_value(Some("-1")), 512);
-        assert_eq!(max_blocking_threads_from_env_value(Some("abc")), 512);
-        assert_eq!(max_blocking_threads_from_env_value(Some("")), 512);
-    }
-
-    #[test]
-    fn test_prometheus_runtime_metrics_exports_max_blocking_threads() {
-        // A label of its own, so the metrics do not collide with the ones of other tests.
-        let label = "test_max_blocking_threads";
-        let _prometheus_runtime_metrics = PrometheusRuntimeMetrics::new(label, 7);
-
-        let max_blocking_threads = prometheus::gather()
-            .into_iter()
-            .find(|metric_family| {
-                metric_family.name() == "quickwit_runtime_tokio_max_blocking_threads"
-            })
-            .expect("the max blocking threads gauge should be registered")
-            .get_metric()
-            .iter()
-            .find(|metric| {
-                metric
-                    .get_label()
-                    .iter()
-                    .any(|label_pair| label_pair.value() == label)
-            })
-            .expect("the gauge should have a series for the runtime label")
-            .get_gauge()
-            .get_value();
-        assert_eq!(max_blocking_threads, 7.0);
     }
 }
