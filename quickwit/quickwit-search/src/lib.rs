@@ -74,7 +74,7 @@ use quickwit_metastore::{
 };
 use quickwit_proto::search::{
     PartialHit, ResourceStats, SearchRequest, SearchResponse, SplitIdAndFooterOffsets,
-    SplitsByOutcome,
+    SplitsByOutcome, StorageDownloadStats,
 };
 use quickwit_proto::types::IndexUid;
 use quickwit_storage::StorageResolver;
@@ -493,6 +493,30 @@ pub(crate) fn merge_splits_by_outcome_it(
         merge_splits_by_outcome(new, &mut acc);
     }
     acc
+}
+
+pub(crate) fn merge_storage_download_stats_it(
+    stats_it: impl IntoIterator<Item = Option<StorageDownloadStats>>,
+) -> Option<StorageDownloadStats> {
+    let mut acc: Option<StorageDownloadStats> = None;
+    for new in stats_it {
+        merge_storage_download_stats(new, &mut acc);
+    }
+    acc
+}
+
+pub(crate) fn merge_storage_download_stats(
+    new_opt: Option<StorageDownloadStats>,
+    acc_opt: &mut Option<StorageDownloadStats>,
+) {
+    if let Some(new) = new_opt {
+        if let Some(acc) = acc_opt {
+            acc.download_num_bytes += new.download_num_bytes;
+            acc.download_num_requests += new.download_num_requests;
+        } else {
+            *acc_opt = Some(new);
+        }
+    }
 }
 
 fn merge_resource_stats(

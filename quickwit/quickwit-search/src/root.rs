@@ -792,6 +792,7 @@ pub fn get_count_from_metadata(split_metadatas: &[SplitMetadata]) -> Vec<LeafSea
                 processed_from_metadata: 1,
                 ..Default::default()
             }),
+            storage_download_stats: None,
         })
         .collect()
 }
@@ -912,6 +913,11 @@ pub(crate) async fn search_partial_hits_phase(
 
     if leaf_search_response.splits_by_outcome.is_none() {
         leaf_search_response.splits_by_outcome = Some(Default::default());
+    }
+    // No stats means that no leaf read any split, e.g. when every split was answered from its
+    // metadata: report it as zero reads.
+    if leaf_search_response.storage_download_stats.is_none() {
+        leaf_search_response.storage_download_stats = Some(Default::default());
     }
 
     Ok(leaf_search_response)
@@ -1133,6 +1139,7 @@ async fn root_search_aux(
         failed_splits: first_phase_result.failed_splits,
         num_successful_splits: first_phase_result.num_successful_splits,
         splits_by_outcome: first_phase_result.splits_by_outcome,
+        storage_download_stats: first_phase_result.storage_download_stats,
     })
 }
 
@@ -1369,6 +1376,8 @@ fn record_request_span(search_request: &SearchRequest) -> tracing::Span {
         targeted_splits_bytes = tracing::field::Empty,
         num_targeted_splits = tracing::field::Empty,
         query_complexity_factor = tracing::field::Empty,
+        download_num_bytes = tracing::field::Empty,
+        download_num_requests = tracing::field::Empty,
     );
     if let Some(agg) = search_request.aggregation_request.as_ref() {
         record_all!(span, agg = %agg);

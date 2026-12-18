@@ -25,7 +25,7 @@ use quickwit_common::numeric_types::num_proj::{
 use quickwit_doc_mapper::{FastFieldWarmupInfo, WarmupInfo};
 use quickwit_proto::search::{
     LeafSearchResponse, PartialHit, ResourceStats, SearchRequest, SortByValue, SortOrder,
-    SortValue, SplitSearchError, SplitsByOutcome, TypeSortKey,
+    SortValue, SplitSearchError, SplitsByOutcome, StorageDownloadStats, TypeSortKey,
 };
 use quickwit_proto::types::SplitId;
 use serde::Deserialize;
@@ -47,7 +47,7 @@ use crate::sort_repr::{ElidableU64, InternalSortValueRepr, InternalValueRepr};
 use crate::top_k_collector::QuickwitSegmentTopKCollector;
 use crate::{
     GlobalDocAddress, merge_resource_stats, merge_resource_stats_it, merge_splits_by_outcome,
-    merge_splits_by_outcome_it,
+    merge_splits_by_outcome_it, merge_storage_download_stats, merge_storage_download_stats_it,
 };
 
 #[derive(Clone, Debug)]
@@ -878,6 +878,7 @@ impl SegmentCollector for QuickwitSegmentCollector {
             num_successful_splits: 1,
             resource_stats: None,
             splits_by_outcome: None,
+            storage_download_stats: None,
         })
     }
 }
@@ -1273,6 +1274,8 @@ fn merge_leaf_responses(
 
     let merged_splits_by_outcome =
         merge_splits_by_outcome_it(leaf_responses.iter().map(|r| r.splits_by_outcome));
+    let merged_storage_download_stats =
+        merge_storage_download_stats_it(leaf_responses.iter().map(|r| r.storage_download_stats));
 
     let merged_intermediate_aggregation_result: Option<Vec<u8>> =
         merge_intermediate_aggregation_result(
@@ -1317,6 +1320,7 @@ fn merge_leaf_responses(
         num_successful_splits,
         resource_stats: merged_resource_stats,
         splits_by_outcome: merged_splits_by_outcome,
+        storage_download_stats: merged_storage_download_stats,
     })
 }
 
@@ -1501,6 +1505,7 @@ pub(crate) struct IncrementalCollector {
     start_offset: usize,
     resource_stats: Option<ResourceStats>,
     splits_by_outcome: Option<SplitsByOutcome>,
+    storage_download_stats: Option<StorageDownloadStats>,
 }
 
 /// Merging intermediate aggregation results totalling fewer bytes than this is cheap enough to run
@@ -1597,6 +1602,7 @@ impl IncrementalCollector {
             num_successful_splits: 0,
             resource_stats: None,
             splits_by_outcome: None,
+            storage_download_stats: None,
         }
     }
 
@@ -1611,10 +1617,12 @@ impl IncrementalCollector {
             num_successful_splits,
             resource_stats,
             splits_by_outcome,
+            storage_download_stats,
         } = leaf_response;
 
         merge_resource_stats(&resource_stats, &mut self.resource_stats);
         merge_splits_by_outcome(splits_by_outcome, &mut self.splits_by_outcome);
+        merge_storage_download_stats(storage_download_stats, &mut self.storage_download_stats);
 
         self.num_hits += num_hits;
         self.top_k_hits.add_entries(partial_hits.into_iter());
@@ -1673,6 +1681,7 @@ impl IncrementalCollector {
             intermediate_aggregation_result,
             resource_stats: self.resource_stats,
             splits_by_outcome: self.splits_by_outcome,
+            storage_download_stats: self.storage_download_stats,
         })
     }
 }
@@ -1683,7 +1692,7 @@ mod tests {
 
     use quickwit_proto::search::{
         LeafSearchResponse, PartialHit, ResourceStats, SearchRequest, SortByValue, SortField,
-        SortOrder, SortValue, SplitSearchError, SplitsByOutcome,
+        SortOrder, SortValue, SplitSearchError, SplitsByOutcome, StorageDownloadStats,
     };
     use tantivy::TantivyDocument;
     use tantivy::aggregation::agg_req::Aggregations;
@@ -2506,6 +2515,7 @@ mod tests {
                 intermediate_aggregation_result: None,
                 resource_stats: None,
                 splits_by_outcome: None,
+                storage_download_stats: None,
             }],
         );
 
@@ -2526,6 +2536,7 @@ mod tests {
                 intermediate_aggregation_result: None,
                 resource_stats: None,
                 splits_by_outcome: None,
+                storage_download_stats: None,
             }
         );
 
@@ -2566,6 +2577,7 @@ mod tests {
                     intermediate_aggregation_result: None,
                     resource_stats: None,
                     splits_by_outcome: None,
+                    storage_download_stats: None,
                 },
                 LeafSearchResponse {
                     num_hits: 10,
@@ -2586,6 +2598,7 @@ mod tests {
                     intermediate_aggregation_result: None,
                     resource_stats: None,
                     splits_by_outcome: None,
+                    storage_download_stats: None,
                 },
             ],
         );
@@ -2620,6 +2633,7 @@ mod tests {
                 intermediate_aggregation_result: None,
                 resource_stats: None,
                 splits_by_outcome: None,
+                storage_download_stats: None,
             }
         );
 
@@ -2668,6 +2682,10 @@ mod tests {
                         cache_hit: 1,
                         ..Default::default()
                     }),
+                    storage_download_stats: Some(StorageDownloadStats {
+                        download_num_bytes: 1000,
+                        download_num_requests: 3,
+                    }),
                 },
                 LeafSearchResponse {
                     num_hits: 10,
@@ -2694,6 +2712,10 @@ mod tests {
                         processed: 1,
                         pruned_before_warmup: 1,
                         ..Default::default()
+                    }),
+                    storage_download_stats: Some(StorageDownloadStats {
+                        download_num_bytes: 500,
+                        download_num_requests: 2,
                     }),
                 },
             ],
@@ -2736,6 +2758,10 @@ mod tests {
                     cache_hit: 1,
                     pruned_before_warmup: 1,
                     ..Default::default()
+                }),
+                storage_download_stats: Some(StorageDownloadStats {
+                    download_num_bytes: 1500,
+                    download_num_requests: 5,
                 }),
             }
         );

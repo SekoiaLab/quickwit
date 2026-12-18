@@ -414,6 +414,8 @@ pub(crate) async fn scroll(
         failed_splits: scroll_context.failed_splits,
         num_successful_splits: scroll_context.num_successful_splits,
         splits_by_outcome: scroll_context.splits_by_outcome,
+        // Scroll pages are served from the cached hits of the first page.
+        storage_download_stats: None,
     })
 }
 /// [`SearcherContext`] provides a common set of variables

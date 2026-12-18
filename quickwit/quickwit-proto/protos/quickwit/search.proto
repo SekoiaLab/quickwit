@@ -327,6 +327,9 @@ message SearchResponse {
 
   // Statistics on the split outcomes
   SplitsByOutcome splits_by_outcome = 10;
+
+  // Object storage reads issued by the leaf searches of this request.
+  StorageDownloadStats storage_download_stats = 11;
 }
 
 message SearchPlanResponse {
@@ -382,6 +385,15 @@ message SplitsByOutcome {
     uint64 cancel_cpu_queue = 8;
     // Cancelled during CPU processing (error or timeout)
     uint64 cancel_cpu = 9;
+}
+
+// Reads that reached the object storage, below every cache layer.
+message StorageDownloadStats {
+    // Bytes downloaded by successful reads.
+    uint64 download_num_bytes = 1;
+    // Read requests started, including failed ones.
+    // Retries performed by the storage client itself are not counted.
+    uint64 download_num_requests = 2;
 }
 
 message ResourceStats {
@@ -533,6 +545,9 @@ message LeafSearchResponse {
 
   // Split outcome counters for all splits targeted by this leaf request.
   optional SplitsByOutcome splits_by_outcome = 9;
+
+  // Object storage reads issued for all splits targeted by this leaf request.
+  optional StorageDownloadStats storage_download_stats = 10;
 }
 
 message SnippetRequest {
