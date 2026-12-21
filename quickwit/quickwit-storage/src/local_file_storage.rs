@@ -28,6 +28,7 @@ use quickwit_config::StorageBackend;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tracing::warn;
 
+use crate::download_counters::{record_download_request, record_downloaded_bytes};
 use crate::metrics::object_storage_get_slice_in_flight_guards;
 use crate::storage::SendableAsync;
 use crate::{
@@ -209,7 +210,8 @@ impl Storage for LocalFileStorage {
     #[tracing::instrument(skip(self), level = "debug")]
     async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
         let full_path = self.full_path(path)?;
-        tokio::task::spawn_blocking(move || {
+        record_download_request();
+        let slice_res: StorageResult<OwnedBytes> = tokio::task::spawn_blocking(move || {
             use std::io::{Read, Seek};
             // we run these io in a spawn_blocking so there is no scheduling delay between each
             // step, as there would be if using tokio async File.
@@ -227,7 +229,10 @@ impl Storage for LocalFileStorage {
         .await
         .map_err(|_| {
             StorageErrorKind::Internal.with_error(anyhow::anyhow!("reading file panicked"))
-        })?
+        })?;
+        let slice: OwnedBytes = slice_res?;
+        record_downloaded_bytes(slice.len() as u64);
+        Ok(slice)
     }
 
     #[tracing::instrument(skip(self), level = "debug")]
@@ -308,6 +313,7 @@ impl Storage for LocalFileStorage {
 
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
         let full_path = self.full_path(path)?;
+        record_download_request();
         let content_bytes = tokio::fs::read(full_path).await.map_err(|err| {
             StorageError::from(err).add_context(format!(
                 "failed to read file {}/{}",
@@ -315,6 +321,7 @@ impl Storage for LocalFileStorage {
                 path.to_string_lossy()
             ))
         })?;
+        record_downloaded_bytes(content_bytes.len() as u64);
         Ok(OwnedBytes::new(content_bytes))
     }
 

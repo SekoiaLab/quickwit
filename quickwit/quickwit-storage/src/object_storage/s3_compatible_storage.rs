@@ -46,6 +46,7 @@ use regex::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{info, instrument, warn};
 
+use crate::download_counters::record_download_request;
 use crate::metrics::{STORAGE_METRICS, object_storage_get_slice_in_flight_guards};
 use crate::metrics_wrappers::{
     ActionLabel, DownloadKind, RequestMetricsWrapperExt, aws_retry_with_metrics,
@@ -648,6 +649,8 @@ impl S3CompatibleObjectStorage {
         range_opt: Option<Range<usize>>,
         admission: GetObjectAdmission,
     ) -> Result<GetObjectOutput, SdkError<GetObjectError>> {
+        // Every attempt counts, including the ones rejected by throttling.
+        record_download_request();
         let key = self.key(path);
         let range_str = range_opt.map(|range| format!("bytes={}-{}", range.start, range.end - 1));
 
@@ -1545,6 +1548,37 @@ mod tests {
             .unwrap();
         assert_eq!(slice.as_slice(), b"abcd");
         assert_eq!(client.actual_requests().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_s3_compatible_storage_get_slice_counts_every_attempt() {
+        tokio::time::pause();
+        // A body that streams a few bytes, then stalls until the attempt times out.
+        let stalled_body = http_body_util::StreamBody::new(
+            futures::stream::iter(vec![Ok::<_, io::Error>(hyper::body::Frame::data(
+                Bytes::from_static(b"ab"),
+            ))])
+            .chain(futures::stream::pending()),
+        );
+        let client = StaticReplayClient::new(vec![
+            get_object_error_event(503, "SlowDown"),
+            get_object_event(206, SdkBody::from_body_1_x(stalled_body)),
+            get_object_event(206, SdkBody::from("abcd")),
+        ]);
+        let s3_storage = s3_storage_for_get_test(client.clone())
+            .with_timeout_policy(timeout_policy(Duration::from_secs(2), 1));
+        let download_counters = std::sync::Arc::new(crate::DownloadCounters::default());
+
+        let slice = crate::count_downloads(
+            download_counters.clone(),
+            s3_storage.get_slice(Path::new("my-path"), 0..4),
+        )
+        .await
+        .unwrap();
+        assert_eq!(slice.as_slice(), b"abcd");
+        assert_eq!(client.actual_requests().count(), 3);
+        // The partial body of the timed-out attempt counts.
+        assert_eq!(download_counters.snapshot(), (2 + 4, 3));
     }
 
     #[tokio::test]

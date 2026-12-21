@@ -44,6 +44,7 @@ use tokio_util::io::StreamReader;
 use tracing::{instrument, warn};
 
 use crate::debouncer::DebouncedStorage;
+use crate::download_counters::record_download_request;
 use crate::metrics::object_storage_get_slice_in_flight_guards;
 use crate::metrics_wrappers::{
     ActionLabel, DownloadKind, DownloadMetricsGuard, DownloadStatus, RequestMetricsWrapperExt,
@@ -223,6 +224,7 @@ impl AzureBlobStorage {
             DownloadKind::Object
         };
         retry(&self.retry_params, || async {
+            record_download_request();
             let (mut response_stream, _in_flight_guards) = if let Some(range) = range_opt.as_ref() {
                 let stream = self
                     .container_client

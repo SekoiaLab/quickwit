@@ -25,6 +25,7 @@ use quickwit_config::StorageBackend;
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::sync::RwLock;
 
+use crate::download_counters::{record_download_request, record_downloaded_bytes};
 use crate::prefix_storage::add_prefix_to_storage;
 use crate::storage::SendableAsync;
 use crate::{
@@ -106,11 +107,14 @@ impl Storage for RamStorage {
     }
 
     async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
+        record_download_request();
         let payload_bytes = self.get_data(path).await.ok_or_else(|| {
             StorageErrorKind::NotFound
                 .with_error(anyhow::anyhow!("failed to find dest_path {:?}", path))
         })?;
-        Ok(payload_bytes.slice(range.start..range.end))
+        let slice = payload_bytes.slice(range.start..range.end);
+        record_downloaded_bytes(slice.len() as u64);
+        Ok(slice)
     }
 
     async fn get_slice_stream(
@@ -136,10 +140,12 @@ impl Storage for RamStorage {
     }
 
     async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
+        record_download_request();
         let payload_bytes = self.get_data(path).await.ok_or_else(|| {
             StorageErrorKind::NotFound
                 .with_error(anyhow::anyhow!("failed to find dest_path {:?}", path))
         })?;
+        record_downloaded_bytes(payload_bytes.len() as u64);
         Ok(payload_bytes)
     }
 

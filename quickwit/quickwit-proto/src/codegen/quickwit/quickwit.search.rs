@@ -319,11 +319,10 @@ pub struct SplitsByOutcome {
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StorageDownloadStats {
-    /// Bytes downloaded by successful reads.
+    /// Bytes received, including the partial bodies of failed or timed-out attempts.
     #[prost(uint64, tag = "1")]
     pub download_num_bytes: u64,
-    /// Read requests started, including failed ones.
-    /// Retries performed by the storage client itself are not counted.
+    /// Requests sent, one per attempt: retries and failed attempts count.
     #[prost(uint64, tag = "2")]
     pub download_num_requests: u64,
 }

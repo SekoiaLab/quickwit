@@ -30,6 +30,7 @@ use quickwit_common::thread_pool::with_priority::{Priority, ThreadPoolWithPriori
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
 use crate::STORAGE_METRICS;
+use crate::download_counters::record_downloaded_bytes;
 
 #[derive(Clone, Copy, Debug)]
 pub enum ActionLabel {
@@ -433,6 +434,7 @@ impl DownloadMetricsGuard {
 
     pub fn record_bytes(&mut self, num_bytes: u64) {
         self.downloaded_bytes += num_bytes;
+        record_downloaded_bytes(num_bytes);
     }
 
     pub fn set_status(&mut self, status: DownloadStatus) {

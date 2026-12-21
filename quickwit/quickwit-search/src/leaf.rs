@@ -39,8 +39,9 @@ use quickwit_query::query_ast::{
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
-    BundleStorage, ByteRangeCache, CountingStorage, DownloadCounters, OwnedBytes, SplitCache,
-    Storage, StorageResolver, TieredSizedCache, TimeoutAndRetryStorage, wrap_storage_with_cache,
+    BundleStorage, ByteRangeCache, DownloadCounters, OwnedBytes, SplitCache, Storage,
+    StorageResolver, TieredSizedCache, TimeoutAndRetryStorage, count_downloads,
+    wrap_storage_with_cache,
 };
 use tantivy::aggregation::agg_req::{AggregationVariants, Aggregations};
 use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard};
@@ -568,14 +569,6 @@ async fn leaf_search_single_split(
     }
 
     let split_id = split.split_id.to_string();
-    // Count the reads of this split search below every cache layer, that is the reads that reach
-    // the object storage. They are added to the totals of the leaf request whatever the outcome
-    // of the split search.
-    let (storage, split_download_counters) = CountingStorage::instrument_storage(storage);
-    let _download_counters_guard = DownloadCountersGuard {
-        split_counters: split_download_counters,
-        leaf_counters: ctx.download_counters.clone(),
-    };
     let byte_range_cache =
         ByteRangeCache::with_infinite_capacity(&quickwit_storage::STORAGE_METRICS.shortlived_cache);
     let (index, hot_directory) = open_index_with_caches(
@@ -1577,13 +1570,16 @@ pub async fn single_doc_mapping_leaf_search(
         };
         let split_id = split.split_id.clone();
         let handle = join_set.spawn(
-            leaf_search_single_split_wrapper(
-                simplified_search_request,
-                leaf_search_context.clone(),
-                index_storage.clone(),
-                split,
-                leaf_split_search_permit,
-                aggregations_limits.clone(),
+            count_downloads(
+                leaf_search_context.download_counters.clone(),
+                leaf_search_single_split_wrapper(
+                    simplified_search_request,
+                    leaf_search_context.clone(),
+                    index_storage.clone(),
+                    split,
+                    leaf_split_search_permit,
+                    aggregations_limits.clone(),
+                ),
             )
             .detect_slow_poll("leaf_single_split")
             .in_current_span(),
@@ -1709,24 +1705,12 @@ impl SplitSearchStateGuard {
 struct LeafSearchContext {
     searcher_context: Arc<SearcherContext>,
     split_outcome_counters: Arc<SplitSearchOutcomeCounters>,
-    /// Object storage reads of all the split searches of the leaf request.
+    /// Object storage reads of all the split searches of the leaf request, whatever their outcome,
+    /// retries included (see [`count_downloads`]).
     download_counters: Arc<DownloadCounters>,
     incremental_merge_collector: Arc<Mutex<IncrementalCollector>>,
     doc_mapper: Arc<DocMapper>,
     split_filter: Arc<RwLock<CanSplitDoBetter>>,
-}
-
-/// Adds the object storage reads of a split search to the totals of its leaf request on drop,
-/// so that failed and cancelled split searches are accounted for too.
-struct DownloadCountersGuard {
-    split_counters: Arc<DownloadCounters>,
-    leaf_counters: Arc<DownloadCounters>,
-}
-
-impl Drop for DownloadCountersGuard {
-    fn drop(&mut self) {
-        self.leaf_counters.add(&self.split_counters);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

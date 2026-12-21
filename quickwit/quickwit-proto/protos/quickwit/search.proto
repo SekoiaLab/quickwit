@@ -389,10 +389,9 @@ message SplitsByOutcome {
 
 // Reads that reached the object storage, below every cache layer.
 message StorageDownloadStats {
-    // Bytes downloaded by successful reads.
+    // Bytes received, including the partial bodies of failed or timed-out attempts.
     uint64 download_num_bytes = 1;
-    // Read requests started, including failed ones.
-    // Retries performed by the storage client itself are not counted.
+    // Requests sent, one per attempt: retries and failed attempts count.
     uint64 download_num_requests = 2;
 }
 
