@@ -45,6 +45,7 @@ pub struct ControlPlaneMetrics {
 
     // Maintenance mode.
     pub maintenance_mode: IntGauge,
+    pub maintenance_unscheduled_indexes: IntGauge,
 }
 
 impl ControlPlaneMetrics {
@@ -134,6 +135,13 @@ impl Default for ControlPlaneMetrics {
             maintenance_mode: new_gauge(
                 "maintenance_mode",
                 "Whether the control plane is in maintenance mode (1 = enabled, 0 = disabled).",
+                "control_plane",
+                &[],
+            ),
+            maintenance_unscheduled_indexes: new_gauge(
+                "maintenance_unscheduled_indexes",
+                "Number of indexes with at least one source that has no indexing pipeline because \
+                 maintenance mode froze the indexing plan (always 0 outside maintenance mode).",
                 "control_plane",
                 &[],
             ),
