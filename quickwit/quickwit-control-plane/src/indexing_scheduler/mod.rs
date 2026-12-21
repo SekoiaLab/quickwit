@@ -354,12 +354,8 @@ impl IndexingScheduler {
         self.state.current_targeted_physical_plan = Some(plan);
     }
 
-    /// Updates the `maintenance_unscheduled_indexes` gauge with the number of indexes that have
-    /// a source the scheduler would schedule if it rebuilt the plan now but that has no indexing
-    /// task in the frozen plan. Logs a sample of the indexes that were not reported on the
-    /// previous call.
-    ///
-    /// Must only be called while maintenance mode is active.
+    /// Must only be called in maintenance mode: outside of it, the gauge is reset by
+    /// `rebuild_plan`.
     pub(crate) fn update_maintenance_unscheduled_indexes(&mut self, model: &ControlPlaneModel) {
         let index_uids = find_indexes_with_unscheduled_sources(
             model,
