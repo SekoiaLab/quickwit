@@ -25,7 +25,6 @@ use fnv::{FnvHashMap, FnvHashSet};
 use itertools::Itertools;
 use once_cell::sync::OnceCell;
 use quickwit_common::pretty::PrettySample;
-use quickwit_common::rate_limited_warn;
 use quickwit_config::{
     FileSourceParams, SourceParams, disable_ingest_v1, indexing_pipeline_params_fingerprint,
 };
@@ -357,7 +356,8 @@ impl IndexingScheduler {
 
     /// Updates the `maintenance_unscheduled_indexes` gauge with the number of indexes that have
     /// a source the scheduler would schedule if it rebuilt the plan now but that has no indexing
-    /// task in the frozen plan. Logs the index UIDs when that set changes.
+    /// task in the frozen plan. Logs a sample of the indexes that were not reported on the
+    /// previous call.
     ///
     /// Must only be called while maintenance mode is active.
     pub(crate) fn update_maintenance_unscheduled_indexes(&mut self, model: &ControlPlaneModel) {
@@ -368,17 +368,18 @@ impl IndexingScheduler {
         crate::metrics::CONTROL_PLANE_METRICS
             .maintenance_unscheduled_indexes
             .set(index_uids.len() as i64);
-        if !index_uids.is_empty() && index_uids != self.state.maintenance_unscheduled_index_uids {
-            let index_uids_str: Vec<String> = index_uids
-                .iter()
-                .map(|index_uid| index_uid.to_string())
-                .collect();
-            rate_limited_warn!(
-                limit_per_min = 6,
+        let previous_index_uids = &self.state.maintenance_unscheduled_index_uids;
+        let new_index_uids: Vec<String> = index_uids
+            .iter()
+            .filter(|index_uid| previous_index_uids.binary_search(index_uid).is_err())
+            .map(|index_uid| index_uid.to_string())
+            .collect();
+        if !new_index_uids.is_empty() {
+            warn!(
+                num_new_indexes = new_index_uids.len(),
                 num_unscheduled_indexes = index_uids.len(),
-                index_uids = ?PrettySample::new(&index_uids_str, 20),
-                "maintenance mode: indexes have sources without indexing pipelines because the \
-                 indexing plan is frozen"
+                new_index_uids = ?PrettySample::new(&new_index_uids, 20),
+                "maintenance mode: new indexes have sources that couldn't be scheduled"
             );
         }
         self.state.maintenance_unscheduled_index_uids = index_uids;
