@@ -36,7 +36,7 @@ use quickwit_proto::indexing::{
     ApplyIndexingPlanRequest, CpuCapacity, IndexingService, IndexingTask, PIPELINE_FULL_CAPACITY,
     PIPELINE_THROUGHPUT,
 };
-use quickwit_proto::types::{NodeId, PipelineUid};
+use quickwit_proto::types::{IndexUid, NodeId, PipelineUid};
 use scheduling::{SourceToSchedule, SourceToScheduleType};
 use serde::Serialize;
 use tracing::{debug, info, warn};
@@ -67,6 +67,10 @@ pub struct IndexingSchedulerState {
     pub current_targeted_physical_plan: Option<PhysicalIndexingPlan>,
     #[serde(skip)]
     pub last_applied_plan_timestamp: Option<Instant>,
+    /// In maintenance mode, indexes with a source that would be scheduled if the plan was
+    /// rebuilt but has no indexing task in the frozen plan. Always empty outside maintenance.
+    #[serde(skip)]
+    pub maintenance_unscheduled_index_uids: Vec<IndexUid>,
 }
 
 /// The [`IndexingScheduler`] is responsible for listing indexing tasks and assigning them to
@@ -286,6 +290,33 @@ fn get_sources_to_schedule(model: &ControlPlaneModel) -> Vec<SourceToSchedule> {
     sources
 }
 
+/// Returns the sorted UIDs of the indexes that have at least one source the scheduler would
+/// assign indexing tasks to if it rebuilt the plan from `model` now, but that has no indexing
+/// task in `plan_opt`. Sources are matched by index UID and source ID, so the sources of a
+/// deleted and recreated index are reported until the plan is rebuilt.
+fn find_indexes_with_unscheduled_sources(
+    model: &ControlPlaneModel,
+    plan_opt: Option<&PhysicalIndexingPlan>,
+) -> Vec<IndexUid> {
+    let scheduled_sources: FnvHashSet<(&IndexUid, &str)> = plan_opt
+        .into_iter()
+        .flat_map(|plan| plan.indexing_tasks_per_indexer().values())
+        .flatten()
+        .map(|task| (task.index_uid(), task.source_id.as_str()))
+        .collect();
+    let mut index_uids: Vec<IndexUid> = get_sources_to_schedule(model)
+        .into_iter()
+        .filter(|source| {
+            let source_uid = &source.source_uid;
+            !scheduled_sources.contains(&(&source_uid.index_uid, source_uid.source_id.as_str()))
+        })
+        .map(|source| source.source_uid.index_uid)
+        .collect();
+    index_uids.sort_unstable();
+    index_uids.dedup();
+    index_uids
+}
+
 /// Holds the pre-validated tasks to move for a single swap entry.
 /// Tasks are collected from the original plan before any modifications.
 struct ValidSwapOperation {
@@ -323,6 +354,41 @@ impl IndexingScheduler {
         self.state.current_targeted_physical_plan = Some(plan);
     }
 
+    /// Must only be called in maintenance mode: outside of it, the gauge is reset by
+    /// `rebuild_plan`.
+    pub(crate) fn update_maintenance_unscheduled_indexes(&mut self, model: &ControlPlaneModel) {
+        let index_uids = find_indexes_with_unscheduled_sources(
+            model,
+            self.state.current_targeted_physical_plan.as_ref(),
+        );
+        crate::metrics::CONTROL_PLANE_METRICS
+            .maintenance_unscheduled_indexes
+            .set(index_uids.len() as i64);
+        let previous_index_uids = &self.state.maintenance_unscheduled_index_uids;
+        let new_index_uids: Vec<String> = index_uids
+            .iter()
+            .filter(|index_uid| previous_index_uids.binary_search(index_uid).is_err())
+            .map(|index_uid| index_uid.to_string())
+            .collect();
+        if !new_index_uids.is_empty() {
+            warn!(
+                num_new_indexes = new_index_uids.len(),
+                num_unscheduled_indexes = index_uids.len(),
+                new_index_uids = ?PrettySample::new(&new_index_uids, 20),
+                "maintenance mode: new indexes have sources that couldn't be scheduled"
+            );
+        }
+        self.state.maintenance_unscheduled_index_uids = index_uids;
+    }
+
+    /// Resets the `maintenance_unscheduled_indexes` gauge.
+    fn clear_maintenance_unscheduled_indexes(&mut self) {
+        crate::metrics::CONTROL_PLANE_METRICS
+            .maintenance_unscheduled_indexes
+            .set(0);
+        self.state.maintenance_unscheduled_index_uids.clear();
+    }
+
     /// Should be called whenever a change in the list of index/shard has
     /// happened.
     ///
@@ -336,6 +402,7 @@ impl IndexingScheduler {
         if is_maintenance {
             return;
         }
+        self.clear_maintenance_unscheduled_indexes();
         crate::metrics::CONTROL_PLANE_METRICS.schedule_total.inc();
 
         let notify_on_drop = self.next_rebuild_tracker.start_rebuild();
@@ -391,6 +458,9 @@ impl IndexingScheduler {
     /// - If node IDs differ, schedule a new indexing plan.
     /// - If indexing tasks differ, apply again the last plan.
     pub(crate) fn control_running_plan(&mut self, model: &ControlPlaneModel, is_maintenance: bool) {
+        if is_maintenance {
+            self.update_maintenance_unscheduled_indexes(model);
+        }
         let current_targeted_plan =
             if let Some(current_targeted) = &self.state.current_targeted_physical_plan {
                 current_targeted
@@ -1897,6 +1967,105 @@ mod tests {
         model.insert_shards(&index_uid, &"ingest_v2".to_string(), vec![shard]);
         let shards: Vec<SourceToSchedule> = get_sources_to_schedule(&model);
         assert_eq!(shards.len(), 3);
+    }
+
+    #[test]
+    fn test_maintenance_unscheduled_indexes() {
+        let kafka_source = |source_id: &str| {
+            SourceConfig::for_test(
+                source_id,
+                SourceParams::Kafka(KafkaSourceParams {
+                    topic: "kafka-topic".to_string(),
+                    client_log_level: None,
+                    client_params: serde_json::json!({}),
+                    enable_backfill_mode: false,
+                }),
+            )
+        };
+        let indexing_task = |index_uid: &IndexUid, source_id: &str| IndexingTask {
+            index_uid: Some(index_uid.clone()),
+            source_id: source_id.to_string(),
+            pipeline_uid: Some(PipelineUid::for_test(0u128)),
+            shard_ids: Vec::new(),
+            params_fingerprint: 0,
+        };
+        let mut scheduler = IndexingScheduler::new(
+            "test-cluster".to_string(),
+            NodeId::from_str("test-node"),
+            IndexerPool::default(),
+        );
+        let mut model = ControlPlaneModel::default();
+        let mut frozen_plan = PhysicalIndexingPlan::with_indexer_ids(&["indexer-1".to_string()]);
+
+        // An index whose source is in the frozen plan is scheduled.
+        let index_metadata = IndexMetadata::for_test("scheduled-index", "ram:///scheduled");
+        let scheduled_index_uid = index_metadata.index_uid.clone();
+        model.add_index(index_metadata);
+        model
+            .add_source(&scheduled_index_uid, kafka_source("kafka"))
+            .unwrap();
+        frozen_plan.add_indexing_task("indexer-1", indexing_task(&scheduled_index_uid, "kafka"));
+        // The frozen plan references a previous incarnation of a recreated index.
+        frozen_plan.add_indexing_task(
+            "indexer-1",
+            indexing_task(&IndexUid::for_test("recreated-index", 0), "kafka"),
+        );
+        scheduler.load_frozen_plan(frozen_plan);
+        scheduler.update_maintenance_unscheduled_indexes(&model);
+        assert!(
+            scheduler
+                .state
+                .maintenance_unscheduled_index_uids
+                .is_empty()
+        );
+
+        // Sources that never get indexing tasks are ignored.
+        let mut index_metadata = IndexMetadata::for_test("void-index", "ram:///void");
+        index_metadata
+            .add_source(SourceConfig::for_test("void", SourceParams::void()))
+            .unwrap();
+        model.add_index(index_metadata);
+        scheduler.update_maintenance_unscheduled_indexes(&model);
+        assert!(
+            scheduler
+                .state
+                .maintenance_unscheduled_index_uids
+                .is_empty()
+        );
+
+        // An index created while the plan is frozen is unscheduled, and so is a recreated one.
+        let index_metadata = IndexMetadata::for_test("new-index", "ram:///new");
+        let new_index_uid = index_metadata.index_uid.clone();
+        model.add_index(index_metadata);
+        model
+            .add_source(&new_index_uid, kafka_source("kafka-1"))
+            .unwrap();
+        model
+            .add_source(&new_index_uid, kafka_source("kafka-2"))
+            .unwrap();
+        let mut index_metadata = IndexMetadata::for_test("recreated-index", "ram:///recreated");
+        index_metadata.index_uid = IndexUid::for_test("recreated-index", 1);
+        let recreated_index_uid = index_metadata.index_uid.clone();
+        model.add_index(index_metadata);
+        model
+            .add_source(&recreated_index_uid, kafka_source("kafka"))
+            .unwrap();
+        scheduler.update_maintenance_unscheduled_indexes(&model);
+        let mut expected_index_uids = vec![new_index_uid, recreated_index_uid];
+        expected_index_uids.sort();
+        assert_eq!(
+            scheduler.state.maintenance_unscheduled_index_uids,
+            expected_index_uids
+        );
+
+        // Leaving maintenance mode rebuilds the plan and resets the count.
+        scheduler.rebuild_plan(&model, false);
+        assert!(
+            scheduler
+                .state
+                .maintenance_unscheduled_index_uids
+                .is_empty()
+        );
     }
 
     #[test]
