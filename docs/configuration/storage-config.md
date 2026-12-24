@@ -54,7 +54,7 @@ This section contains one configuration subsection per storage provider. If a st
 | `region` | The AWS region to send requests to. | `us-east-1` (SDK default) |
 | `endpoint` | Custom endpoint for use with S3-compatible providers. | SDK default |
 | `force_path_style_access` | Disables [virtual-hosted–style](https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html) requests. Required by some S3-compatible providers (Ceph, MinIO). | `false` |
-| `disable_multi_object_delete` | Disables [Multi-Object Delete](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html) requests. Required by some S3-compatible providers (GCS). | `false` |
+| `disable_multi_object_delete` | Disables [Multi-Object Delete](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html) requests. Required by some S3-compatible providers (DigitalOcean). | `false` |
 | `disable_multipart_upload` | Disables [multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) of objects. Required by some S3-compatible providers (GCS). | `false` |
 
 :::warning
@@ -86,7 +86,7 @@ The Garage flavor (`garage`) overrides the `region` parameter to `garage` and fo
 
 *Google Cloud Storage*
 
-The Google Cloud Storage flavor (`gcs`) turns off multi-object delete requests and multipart uploads.
+The Google Cloud Storage flavor (`gcs`) turns off multipart uploads. Multi-object delete requests stay on: GCS [supports them](https://cloud.google.com/storage/docs/release-notes#April_08_2026) since April 2026.
 
 *MinIO flavor*
 

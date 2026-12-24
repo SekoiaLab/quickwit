@@ -375,7 +375,8 @@ impl S3StorageConfig {
                 self.force_path_style_access = true;
             }
             Some(StorageBackendFlavor::Gcs) => {
-                self.disable_multi_object_delete = true;
+                // GCS supports multi-object delete requests (up to 1,000 keys) since April 2026:
+                // https://cloud.google.com/storage/docs/release-notes#April_08_2026
                 self.disable_multipart_upload = true;
             }
             Some(StorageBackendFlavor::MinIO) => {
@@ -527,7 +528,7 @@ mod tests {
         assert!(garage_storage_config.force_path_style_access);
 
         let gcs_storage_config = storage_configs[2].as_s3().unwrap();
-        assert!(gcs_storage_config.disable_multi_object_delete);
+        assert!(!gcs_storage_config.disable_multi_object_delete);
         assert!(gcs_storage_config.disable_multipart_upload);
 
         let minio_storage_config = storage_configs[3].as_s3().unwrap();
