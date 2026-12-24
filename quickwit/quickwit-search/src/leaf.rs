@@ -1869,13 +1869,24 @@ mod tests {
                 resource_stats: Some(resource_stats),
             })),
         );
+        // A split answered by the partial result cache has no resource stats: it cost nothing.
+        split_results.add_split_search(
+            "cache_hit",
+            Ok(Some(SplitSearchOutput {
+                result: PartialLeafSearchResponse {
+                    num_hits: 2,
+                    ..Default::default()
+                },
+                resource_stats: None,
+            })),
+        );
         split_results.add_split_search("pruned", Ok(None));
         split_results.add_split_search("failed", Err(SearchError::Internal("error".to_string())));
 
         let leaf_response =
             assemble_leaf_response(PartialLeafSearchResponse::default(), split_results.stats);
-        assert_eq!(leaf_response.num_attempted_splits, 2);
-        assert_eq!(leaf_response.num_successful_splits, 1);
+        assert_eq!(leaf_response.num_attempted_splits, 3);
+        assert_eq!(leaf_response.num_successful_splits, 2);
         let failed_split_ids: Vec<&str> = leaf_response
             .failed_splits
             .iter()
