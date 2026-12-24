@@ -23,8 +23,8 @@ use quickwit_doc_mapper::tag_pruning::extract_tags_from_query;
 use quickwit_indexing::TestSandbox;
 use quickwit_opentelemetry::otlp::TraceId;
 use quickwit_proto::search::{
-    CountHits, LeafListTermsResponse, ListTermsRequest, PartialHit, SearchRequest, SortByValue,
-    SortDatetimeFormat, SortField, SortOrder, SortValue, SplitIdAndFooterOffsets,
+    CountHits, LeafListTermsResponse, ListTermsRequest, PartialHit, ScrollRequest, SearchRequest,
+    SortByValue, SortDatetimeFormat, SortField, SortOrder, SortValue, SplitIdAndFooterOffsets,
     StorageDownloadStats,
 };
 use quickwit_query::query_ast::{
@@ -2920,6 +2920,92 @@ fn read_counting_storage_resolver(test_sandbox: &TestSandbox) -> StorageResolver
         ))
         .build()
         .unwrap()
+}
+
+#[tokio::test]
+async fn test_scroll_pages_report_storage_downloads() -> anyhow::Result<()> {
+    let index_id = "test-scroll-storage-download-stats";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &["body"]).await?;
+    test_sandbox
+        .add_documents(vec![json!({"body": "doc 1"}), json!({"body": "doc 2"})])
+        .await?;
+    test_sandbox
+        .add_documents(vec![json!({"body": "doc 3"})])
+        .await?;
+
+    let socket_addr = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 7280u16);
+    let searcher_pool = SearcherPool::default();
+    let cluster_client = ClusterClient::new(SearchJobPlacer::new(searcher_pool.clone()));
+    let searcher_context = Arc::new(SearcherContext::new(SearcherConfig::default(), None, None));
+    let search_service = Arc::new(SearchServiceImpl::new(
+        test_sandbox.metastore(),
+        read_counting_storage_resolver(&test_sandbox),
+        cluster_client.clone(),
+        searcher_context.clone(),
+    ));
+    searcher_pool.insert(
+        socket_addr,
+        SearchServiceClient::from_service(search_service, socket_addr),
+    );
+    let search_request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: qast_json_helper("doc", &["body"]),
+        max_hits: 1,
+        scroll_ttl_secs: Some(60),
+        ..Default::default()
+    };
+    // The first page caches the hits of the following pages.
+    let response = root_search(
+        &searcher_context,
+        search_request,
+        test_sandbox.metastore(),
+        &cluster_client,
+    )
+    .await?;
+    assert_eq!(response.hits.len(), 1);
+    let mut scroll_id = response.scroll_id.unwrap();
+
+    // Pages 2 and 3 are served from the cached hits: they only read the doc store block of their
+    // hit.
+    for _ in 0..2 {
+        let page = crate::service::scroll(
+            ScrollRequest {
+                scroll_id,
+                scroll_ttl_secs: Some(60),
+            },
+            &cluster_client,
+            &searcher_context,
+        )
+        .await?;
+        assert_eq!(page.hits.len(), 1);
+        let download_stats = page.storage_download_stats.unwrap();
+        assert_eq!(download_stats.download_num_requests, 1);
+        assert!(download_stats.download_num_bytes > 0);
+        scroll_id = page.scroll_id.unwrap();
+    }
+
+    // No cached hit is left: page 4 searches the splits again for a new batch, which reads them.
+    let page = crate::service::scroll(
+        ScrollRequest {
+            scroll_id,
+            scroll_ttl_secs: Some(60),
+        },
+        &cluster_client,
+        &searcher_context,
+    )
+    .await?;
+    assert!(page.hits.is_empty());
+    let download_stats = page.storage_download_stats.unwrap();
+    assert!(download_stats.download_num_requests > 0);
+    assert!(download_stats.download_num_bytes > 0);
+
+    test_sandbox.assert_quit().await;
+    Ok(())
 }
 
 #[tokio::test]
