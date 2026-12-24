@@ -1209,7 +1209,7 @@ pub(crate) fn merge_leaf_responses(
         })
         .collect();
     let result = collector.merge_fruits(results)?;
-    Ok(stats.into_leaf_response(result))
+    Ok(result.into_leaf_response(stats))
 }
 
 fn map_error(error: postcard::Error) -> TantivyError {
@@ -1303,35 +1303,14 @@ fn merge_partial_responses(
 /// the splits that failed, how many were searched, and what it cost.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LeafSearchStats {
-    failed_splits: Vec<SplitSearchError>,
-    num_attempted_splits: u64,
-    num_successful_splits: u64,
-    resource_stats: Option<ResourceStats>,
-    splits_by_outcome: Option<SplitsByOutcome>,
+    pub failed_splits: Vec<SplitSearchError>,
+    pub num_attempted_splits: u64,
+    pub num_successful_splits: u64,
+    pub resource_stats: Option<ResourceStats>,
+    pub splits_by_outcome: Option<SplitsByOutcome>,
 }
 
 impl LeafSearchStats {
-    /// Records a split that was searched, whether or not its result can then be merged. A split
-    /// answered by the partial result cache or by its metadata has no `resource_stats`: it costs
-    /// nothing.
-    pub(crate) fn add_searched_split(&mut self, resource_stats: Option<ResourceStats>) {
-        self.num_attempted_splits += 1;
-        merge_resource_stats(&resource_stats, &mut self.resource_stats);
-    }
-
-    /// Records a searched split whose result was merged.
-    pub(crate) fn add_successful_split(&mut self) {
-        self.num_successful_splits += 1;
-    }
-
-    pub(crate) fn add_failed_split(&mut self, split_error: SplitSearchError) {
-        self.failed_splits.push(split_error);
-    }
-
-    pub(crate) fn set_splits_by_outcome(&mut self, splits_by_outcome: SplitsByOutcome) {
-        self.splits_by_outcome = Some(splits_by_outcome);
-    }
-
     pub(crate) fn merge(&mut self, other: LeafSearchStats) {
         self.failed_splits.extend(other.failed_splits);
         self.num_attempted_splits += other.num_attempted_splits;
@@ -1339,27 +1318,31 @@ impl LeafSearchStats {
         merge_resource_stats(&other.resource_stats, &mut self.resource_stats);
         merge_splits_by_outcome(other.splits_by_outcome, &mut self.splits_by_outcome);
     }
+}
 
-    /// Assembles the leaf response of `result`.
-    pub(crate) fn into_leaf_response(
-        self,
-        result: PartialLeafSearchResponse,
-    ) -> LeafSearchResponse {
+/// Methods of [`PartialLeafSearchResponse`], which is generated in `quickwit-proto`.
+pub(crate) trait PartialLeafSearchResponseExt {
+    /// Assembles the leaf response of this result, with its `stats`.
+    fn into_leaf_response(self, stats: LeafSearchStats) -> LeafSearchResponse;
+}
+
+impl PartialLeafSearchResponseExt for PartialLeafSearchResponse {
+    fn into_leaf_response(self, stats: LeafSearchStats) -> LeafSearchResponse {
         LeafSearchResponse {
-            num_hits: result.num_hits,
-            partial_hits: result.partial_hits,
-            intermediate_aggregation_result: result.intermediate_aggregation_result,
-            failed_splits: self.failed_splits,
-            num_attempted_splits: self.num_attempted_splits,
-            num_successful_splits: self.num_successful_splits,
-            resource_stats: self.resource_stats,
-            splits_by_outcome: self.splits_by_outcome,
+            num_hits: self.num_hits,
+            partial_hits: self.partial_hits,
+            intermediate_aggregation_result: self.intermediate_aggregation_result,
+            failed_splits: stats.failed_splits,
+            num_attempted_splits: stats.num_attempted_splits,
+            num_successful_splits: stats.num_successful_splits,
+            resource_stats: stats.resource_stats,
+            splits_by_outcome: stats.splits_by_outcome,
         }
     }
 }
 
 /// Splits a leaf response into its result and its stats, the inverse of
-/// [`LeafSearchStats::into_leaf_response`].
+/// [`PartialLeafSearchResponseExt::into_leaf_response`].
 pub(crate) fn split_leaf_response(
     leaf_response: LeafSearchResponse,
 ) -> (PartialLeafSearchResponse, LeafSearchStats) {

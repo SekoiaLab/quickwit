@@ -55,8 +55,8 @@ use tracing::*;
 use ulid::Ulid;
 
 use crate::collector::{
-    IncrementalCollector, LeafSearchStats, make_collector_for_split, make_merge_collector,
-    split_leaf_response,
+    IncrementalCollector, LeafSearchStats, PartialLeafSearchResponseExt, make_collector_for_split,
+    make_merge_collector, split_leaf_response,
 };
 use crate::cost::compute_split_query_cost;
 use crate::metrics::SplitSearchOutcomeCounters;
@@ -66,7 +66,7 @@ use crate::search_permit_provider::{
 };
 use crate::service::{SearcherContext, deserialize_doc_mapper};
 use crate::soft_delete_query::SoftDeleteQuery;
-use crate::{QuickwitAggregations, SearchError};
+use crate::{QuickwitAggregations, SearchError, merge_resource_stats};
 
 async fn get_split_footer_from_cache_or_fetch(
     index_storage: Arc<dyn Storage>,
@@ -1433,7 +1433,7 @@ pub async fn multi_index_leaf_search(
         .instrument(info_span!("incremental_merge_finalize"))
         .await
         .context("failed to merge split search responses")??;
-    Ok(stats.into_leaf_response(result))
+    Ok(result.into_leaf_response(stats))
 }
 
 async fn finalize_incremental_merge(
@@ -1635,7 +1635,7 @@ pub async fn single_doc_mapping_leaf_search(
     };
 
     for (split_id, split_search_join_error) in split_search_join_errors {
-        stats.add_failed_split(SplitSearchError {
+        stats.failed_splits.push(SplitSearchError {
             split_id,
             error: SearchError::from(split_search_join_error).to_string(),
             retryable_error: true,
@@ -1646,12 +1646,12 @@ pub async fn single_doc_mapping_leaf_search(
         .instrument(info_span!("incremental_merge_intermediate"))
         .await
         .context("failed to merge split search responses")??;
-    stats.set_splits_by_outcome(
+    stats.splits_by_outcome = Some(
         leaf_search_context
             .split_outcome_counters
             .split_by_outcome(),
     );
-    Ok(stats.into_leaf_response(result))
+    Ok(result.into_leaf_response(stats))
 }
 
 #[derive(Copy, Clone)]
@@ -1729,11 +1729,13 @@ impl SplitResults {
                 resource_stats,
             })) => {
                 // The split was searched even if its result cannot be merged: it counts as
-                // attempted, with what it cost.
-                self.stats.add_searched_split(resource_stats);
+                // attempted, with what it cost. A split answered by the partial result cache or by
+                // its metadata has no resource stats: it cost nothing.
+                self.stats.num_attempted_splits += 1;
+                merge_resource_stats(&resource_stats, &mut self.stats.resource_stats);
                 match self.collector.add_result(result) {
-                    Ok(()) => self.stats.add_successful_split(),
-                    Err(err) => self.stats.add_failed_split(SplitSearchError {
+                    Ok(()) => self.stats.num_successful_splits += 1,
+                    Err(err) => self.stats.failed_splits.push(SplitSearchError {
                         split_id: split_id.to_string(),
                         error: format!("Error parsing aggregation result: {err}"),
                         retryable_error: true,
@@ -1741,7 +1743,7 @@ impl SplitResults {
                 }
             }
             Ok(None) => {}
-            Err(err) => self.stats.add_failed_split(SplitSearchError {
+            Err(err) => self.stats.failed_splits.push(SplitSearchError {
                 split_id: split_id.to_string(),
                 error: format!("{err}"),
                 retryable_error: true,
@@ -1870,9 +1872,8 @@ mod tests {
         split_results.add_split_search("pruned", Ok(None));
         split_results.add_split_search("failed", Err(SearchError::Internal("error".to_string())));
 
-        let leaf_response = split_results
-            .stats
-            .into_leaf_response(PartialLeafSearchResponse::default());
+        let leaf_response =
+            PartialLeafSearchResponse::default().into_leaf_response(split_results.stats);
         assert_eq!(leaf_response.num_attempted_splits, 2);
         assert_eq!(leaf_response.num_successful_splits, 1);
         let failed_split_ids: Vec<&str> = leaf_response
