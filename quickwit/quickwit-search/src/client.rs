@@ -154,7 +154,7 @@ impl SearchServiceClient {
             SearchServiceClientImpl::Grpc(grpc_client) => {
                 let nb_docs_fetched = request.partial_hits.len();
                 let tonic_request = Request::new(request);
-                let all_hits = grpc_client
+                let (all_hits, storage_download_stats) = grpc_client
                     .stream_fetch_docs(tonic_request)
                     .await
                     .map_err(|tonic_error| parse_grpc_error(tonic_error, "stream_fetch_docs"))?
@@ -162,14 +162,21 @@ impl SearchServiceClient {
                     // TODO stream item errors are all collapsed into SearchError::Internal
                     .map_err(|tonic_error| parse_grpc_error(tonic_error, "stream_fetch_docs"))
                     .try_fold(
-                        Vec::with_capacity(nb_docs_fetched),
-                        |mut acc, response| async move {
-                            acc.extend(response.hits);
-                            Ok(acc)
+                        (Vec::with_capacity(nb_docs_fetched), None),
+                        |(mut hits, mut stats_opt), response| async move {
+                            hits.extend(response.hits);
+                            crate::merge_storage_download_stats(
+                                response.storage_download_stats,
+                                &mut stats_opt,
+                            );
+                            Ok((hits, stats_opt))
                         },
                     )
                     .await?;
-                Ok(quickwit_proto::search::FetchDocsResponse { hits: all_hits })
+                Ok(quickwit_proto::search::FetchDocsResponse {
+                    hits: all_hits,
+                    storage_download_stats,
+                })
             }
             SearchServiceClientImpl::Local(service) => service.fetch_docs(request).await,
         }

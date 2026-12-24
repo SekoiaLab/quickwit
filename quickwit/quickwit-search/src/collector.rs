@@ -25,7 +25,8 @@ use quickwit_common::numeric_types::num_proj::{
 use quickwit_doc_mapper::{FastFieldWarmupInfo, WarmupInfo};
 use quickwit_proto::search::{
     LeafSearchResponse, PartialHit, PartialLeafSearchResponse, ResourceStats, SearchRequest,
-    SortByValue, SortOrder, SortValue, SplitSearchError, SplitsByOutcome, TypeSortKey,
+    SortByValue, SortOrder, SortValue, SplitSearchError, SplitsByOutcome, StorageDownloadStats,
+    TypeSortKey,
 };
 use quickwit_proto::types::SplitId;
 use serde::Deserialize;
@@ -45,7 +46,9 @@ use tantivy::{
 use crate::find_trace_ids_collector::{FindTraceIdsCollector, FindTraceIdsSegmentCollector, Span};
 use crate::sort_repr::{ElidableU64, InternalSortValueRepr, InternalValueRepr};
 use crate::top_k_collector::QuickwitSegmentTopKCollector;
-use crate::{GlobalDocAddress, merge_resource_stats, merge_splits_by_outcome};
+use crate::{
+    GlobalDocAddress, merge_resource_stats, merge_splits_by_outcome, merge_storage_download_stats,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) enum SortByComponent {
@@ -1307,6 +1310,7 @@ pub(crate) struct LeafSearchStats {
     pub num_successful_splits: u64,
     pub resource_stats: Option<ResourceStats>,
     pub splits_by_outcome: Option<SplitsByOutcome>,
+    pub storage_download_stats: Option<StorageDownloadStats>,
 }
 
 impl LeafSearchStats {
@@ -1315,6 +1319,10 @@ impl LeafSearchStats {
         self.num_successful_splits += other.num_successful_splits;
         merge_resource_stats(&other.resource_stats, &mut self.resource_stats);
         merge_splits_by_outcome(other.splits_by_outcome, &mut self.splits_by_outcome);
+        merge_storage_download_stats(
+            other.storage_download_stats,
+            &mut self.storage_download_stats,
+        );
     }
 }
 
@@ -1331,6 +1339,7 @@ pub(crate) fn assemble_leaf_response(
         num_successful_splits: stats.num_successful_splits,
         resource_stats: stats.resource_stats,
         splits_by_outcome: stats.splits_by_outcome,
+        storage_download_stats: stats.storage_download_stats,
     }
 }
 
@@ -1347,6 +1356,7 @@ pub(crate) fn split_leaf_response(
         num_successful_splits,
         resource_stats,
         splits_by_outcome,
+        storage_download_stats,
     } = leaf_response;
     let result = PartialLeafSearchResponse {
         num_hits,
@@ -1358,6 +1368,7 @@ pub(crate) fn split_leaf_response(
         num_successful_splits,
         resource_stats,
         splits_by_outcome,
+        storage_download_stats,
     };
     (result, stats)
 }
@@ -1697,6 +1708,7 @@ mod tests {
     use quickwit_proto::search::{
         LeafSearchResponse, PartialHit, PartialLeafSearchResponse, ResourceStats, SearchRequest,
         SortByValue, SortField, SortOrder, SortValue, SplitSearchError, SplitsByOutcome,
+        StorageDownloadStats,
     };
     use tantivy::TantivyDocument;
     use tantivy::aggregation::agg_req::Aggregations;
@@ -2582,6 +2594,10 @@ mod tests {
                     cpu_microsecs: 100,
                     ..Default::default()
                 }),
+                storage_download_stats: Some(StorageDownloadStats {
+                    download_num_bytes: 1_000,
+                    download_num_requests: 3,
+                }),
                 splits_by_outcome: Some(SplitsByOutcome {
                     processed: 3,
                     cache_hit: 1,
@@ -2601,6 +2617,10 @@ mod tests {
                 resource_stats: Some(ResourceStats {
                     cpu_microsecs: 50,
                     ..Default::default()
+                }),
+                storage_download_stats: Some(StorageDownloadStats {
+                    download_num_bytes: 500,
+                    download_num_requests: 2,
                 }),
                 splits_by_outcome: Some(SplitsByOutcome {
                     processed: 1,
@@ -2625,6 +2645,10 @@ mod tests {
                 resource_stats: Some(ResourceStats {
                     cpu_microsecs: 150,
                     ..Default::default()
+                }),
+                storage_download_stats: Some(StorageDownloadStats {
+                    download_num_bytes: 1_500,
+                    download_num_requests: 5,
                 }),
                 splits_by_outcome: Some(SplitsByOutcome {
                     processed: 4,

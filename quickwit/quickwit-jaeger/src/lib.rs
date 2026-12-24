@@ -2723,6 +2723,7 @@ mod tests {
                     failed_splits: Vec::new(),
                     num_successful_splits: 1,
                     splits_by_outcome: None,
+                    storage_download_stats: None,
                 })
             });
 

@@ -327,6 +327,9 @@ message SearchResponse {
 
   // Statistics on the split outcomes
   SplitsByOutcome splits_by_outcome = 10;
+
+  // Object storage reads issued by the leaf searches and the fetch docs of this request.
+  StorageDownloadStats storage_download_stats = 11;
 }
 
 message SearchPlanResponse {
@@ -382,6 +385,14 @@ message SplitsByOutcome {
     uint64 cancel_cpu_queue = 8;
     // Cancelled during CPU processing (error or timeout)
     uint64 cancel_cpu = 9;
+}
+
+// Reads that reached the object storage, below every cache layer.
+message StorageDownloadStats {
+    // Bytes received, including the partial bodies of failed or timed-out attempts.
+    uint64 download_num_bytes = 1;
+    // Requests sent, one per attempt: retries and failed attempts count.
+    uint64 download_num_requests = 2;
 }
 
 message ResourceStats {
@@ -529,6 +540,9 @@ message LeafSearchResponse {
 
   // Split outcome counters for all splits targeted by this leaf request.
   optional SplitsByOutcome splits_by_outcome = 9;
+
+  // Object storage reads issued for all splits targeted by this leaf request.
+  optional StorageDownloadStats storage_download_stats = 10;
 }
 
 // The result of searching one split, or of merging several such results: the hits, their count
@@ -577,6 +591,10 @@ message FetchDocsRequest {
 message FetchDocsResponse {
   // List of complete hits.
   repeated LeafHit hits = 1;
+
+  // Object storage reads issued to fetch the hits. When the response is streamed in batches, only
+  // the first batch carries them.
+  optional StorageDownloadStats storage_download_stats = 2;
 }
 
 message ListTermsRequest {

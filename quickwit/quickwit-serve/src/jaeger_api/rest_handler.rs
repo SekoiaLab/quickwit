@@ -481,6 +481,7 @@ mod tests {
                     failed_splits: Vec::new(),
                     num_successful_splits: 1,
                     splits_by_outcome: None,
+                    storage_download_stats: None,
                 })
             });
         let mock_search_service = Arc::new(mock_search_service);
@@ -514,6 +515,7 @@ mod tests {
                     failed_splits: Vec::new(),
                     num_successful_splits: 1,
                     splits_by_outcome: None,
+                    storage_download_stats: None,
                 })
             });
         let mock_search_service = Arc::new(mock_search_service);

@@ -151,7 +151,10 @@ pub async fn fetch_docs(
             }
         })
         .collect();
-    Ok(FetchDocsResponse { hits })
+    Ok(FetchDocsResponse {
+        hits,
+        storage_download_stats: None,
+    })
 }
 
 /// Maximum number of doc store blocks read at the same time by a fetch docs request, across all

@@ -178,6 +178,17 @@ where F: Future<Output = crate::Result<SearchResponse>>
         let this = self.project();
         let response = ready!(this.tracked.poll(cx));
         record_all!(this.req_span, elapsed_ms = this.start.elapsed().as_millis());
+        if let Some(download_stats) = response
+            .as_ref()
+            .ok()
+            .and_then(|resp| resp.storage_download_stats)
+        {
+            record_all!(
+                this.req_span,
+                download_num_bytes = download_stats.download_num_bytes,
+                download_num_requests = download_stats.download_num_requests,
+            );
+        }
         let _guard = this.req_span.enter();
         if let Err(err) = &response {
             tracing::error!(?err, "root search failed");

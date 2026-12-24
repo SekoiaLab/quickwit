@@ -31,6 +31,7 @@ use quickwit_doc_mapper::{Automaton, DocMapper, FastFieldWarmupInfo, TermRange, 
 use quickwit_proto::search::{
     CountHits, LeafSearchRequest, LeafSearchResponse, PartialHit, PartialLeafSearchResponse,
     ResourceStats, SearchRequest, SortOrder, SortValue, SplitIdAndFooterOffsets, SplitSearchError,
+    StorageDownloadStats,
 };
 use quickwit_query::JsonPath;
 use quickwit_query::query_ast::{
@@ -39,8 +40,8 @@ use quickwit_query::query_ast::{
 };
 use quickwit_query::tokenizers::TokenizerManager;
 use quickwit_storage::{
-    BundleStorage, ByteRangeCache, OwnedBytes, SplitCache, Storage, StorageResolver,
-    TieredSizedCache, TimeoutAndRetryStorage, wrap_storage_with_cache,
+    BundleStorage, ByteRangeCache, DownloadCounters, OwnedBytes, SplitCache, Storage,
+    StorageResolver, TieredSizedCache, TimeoutAndRetryStorage, wrap_storage_with_cache,
 };
 use tantivy::aggregation::agg_req::{AggregationVariants, Aggregations};
 use tantivy::aggregation::{AggContextParams, AggregationLimitsGuard};
@@ -1372,6 +1373,9 @@ pub async fn multi_index_leaf_search(
     //
     // It is a little bit tricky how to handle which is now the incremental_merge_collector, one
     // per index, e.g. when to merge results and how to avoid lock contention.
+    // The storages of all the indexes record their reads in the same counters, reported once for
+    // the whole leaf request.
+    let download_counters = Arc::new(DownloadCounters::default());
     let mut join_set = JoinSet::new();
     for leaf_search_request_ref in leaf_search_request.leaf_requests.into_iter() {
         let index_uri = quickwit_common::uri::Uri::from_str(
@@ -1401,8 +1405,11 @@ pub async fn multi_index_leaf_search(
             let search_request = search_request.clone();
             let aggregation_limits = aggregation_limits.clone();
             let remaining_cost = remaining_cost.clone();
+            let download_counters = download_counters.clone();
             async move {
-                let storage = storage_resolver.resolve(&index_uri).await?;
+                let storage = storage_resolver
+                    .resolve_with_download_counters(&index_uri, download_counters)
+                    .await?;
                 single_doc_mapping_leaf_search(
                     searcher_context,
                     search_request,
@@ -1433,6 +1440,11 @@ pub async fn multi_index_leaf_search(
         .instrument(info_span!("incremental_merge_finalize"))
         .await
         .context("failed to merge split search responses")??;
+    let (download_num_bytes, download_num_requests) = download_counters.snapshot();
+    stats.storage_download_stats = Some(StorageDownloadStats {
+        download_num_bytes,
+        download_num_requests,
+    });
     Ok(assemble_leaf_response(result, stats))
 }
 

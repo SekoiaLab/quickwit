@@ -30,6 +30,7 @@ use quickwit_common::thread_pool::with_priority::{Priority, ThreadPoolWithPriori
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
 use crate::STORAGE_METRICS;
+use crate::download_counters::DownloadRecorder;
 
 #[derive(Clone, Copy, Debug)]
 pub enum ActionLabel {
@@ -549,10 +550,13 @@ where
 /// of the tokio worker that polls this future. Copying several megabytes and faulting in
 /// the pages of the destination buffer takes milliseconds, which is too long to hold a
 /// tokio worker on a node whose runtime is also serving other queries.
-pub async fn collect_with_download_metrics(
+///
+/// The bytes are also recorded with `download_recorder` as they arrive.
+pub(crate) async fn collect_with_download_metrics(
     mut byte_stream: ByteStream,
     kind: DownloadKind,
     assembly_thread_pool_opt: Option<&ThreadPoolWithPriority>,
+    download_recorder: &DownloadRecorder,
 ) -> io::Result<Bytes> {
     // Dropping this future before the body is exhausted drops the guard, which
     // records the partial download as cancelled.
@@ -566,6 +570,7 @@ pub async fn collect_with_download_metrics(
             error
         })?;
         metrics_guard.record_bytes(segment.len() as u64);
+        download_recorder.record_bytes(segment.len() as u64);
         total_num_bytes += segment.len();
         segments.push(segment);
     }

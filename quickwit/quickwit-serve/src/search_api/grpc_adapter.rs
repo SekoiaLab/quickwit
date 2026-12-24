@@ -92,16 +92,20 @@ impl grpc::SearchService for GrpcSearchAdapter {
 
         // If there is only one batch, return it directly to avoid copying to a new vec.
         if fetch_docs_response.hits.len() <= FETCH_DOCS_BATCH_SIZE {
-            let batch = quickwit_proto::search::FetchDocsResponse {
-                hits: fetch_docs_response.hits,
-            };
-            let batch_stream = stream::iter([Ok(batch)]);
+            let batch_stream = stream::iter([Ok(fetch_docs_response)]);
             return Ok(tonic::Response::new(Box::pin(batch_stream)));
         }
 
+        // The download stats go with the first batch only.
+        let mut storage_download_stats_opt = fetch_docs_response.storage_download_stats;
         let batch_stream = stream::iter(fetch_docs_response.hits)
             .chunks(FETCH_DOCS_BATCH_SIZE)
-            .map(|batch| Ok(quickwit_proto::search::FetchDocsResponse { hits: batch }));
+            .map(move |batch| {
+                Ok(quickwit_proto::search::FetchDocsResponse {
+                    hits: batch,
+                    storage_download_stats: storage_download_stats_opt.take(),
+                })
+            });
 
         Ok(tonic::Response::new(Box::pin(batch_stream)))
     }
@@ -201,5 +205,53 @@ impl grpc::SearchService for GrpcSearchAdapter {
         let search_request = request.into_inner();
         let search_result = self.0.search_plan(search_request).await;
         convert_to_grpc_result(search_result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quickwit_proto::search::search_service_server::SearchService as _;
+    use quickwit_proto::search::{
+        FetchDocsRequest, FetchDocsResponse, LeafHit, StorageDownloadStats,
+    };
+    use quickwit_search::MockSearchService;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_stream_fetch_docs_sends_download_stats_with_the_first_batch() {
+        let storage_download_stats = StorageDownloadStats {
+            download_num_bytes: 1_000,
+            download_num_requests: 3,
+        };
+        let mut mock_search_service = MockSearchService::new();
+        mock_search_service
+            .expect_fetch_docs()
+            .return_once(move |_| {
+                Ok(FetchDocsResponse {
+                    hits: vec![LeafHit::default(); 2 * FETCH_DOCS_BATCH_SIZE + 1],
+                    storage_download_stats: Some(storage_download_stats),
+                })
+            });
+        let grpc_adapter = GrpcSearchAdapter::from(
+            Arc::new(mock_search_service) as Arc<dyn quickwit_search::SearchService>
+        );
+
+        let batches: Vec<FetchDocsResponse> = grpc_adapter
+            .stream_fetch_docs(tonic::Request::new(FetchDocsRequest::default()))
+            .await
+            .unwrap()
+            .into_inner()
+            .map(Result::unwrap)
+            .collect()
+            .await;
+
+        assert_eq!(batches.len(), 3);
+        assert_eq!(
+            batches[0].storage_download_stats,
+            Some(storage_download_stats)
+        );
+        assert_eq!(batches[1].storage_download_stats, None);
+        assert_eq!(batches[2].storage_download_stats, None);
     }
 }

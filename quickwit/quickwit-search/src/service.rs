@@ -27,11 +27,11 @@ use quickwit_proto::search::{
     LeafListTermsRequest, LeafListTermsResponse, LeafSearchRequest, LeafSearchResponse,
     ListFieldsRequest, ListFieldsResponse, ListTermsRequest, ListTermsResponse, PutKvRequest,
     ReportSplitsRequest, ReportSplitsResponse, ScrollRequest, SearchPlanResponse, SearchRequest,
-    SearchResponse, SnippetRequest,
+    SearchResponse, SnippetRequest, StorageDownloadStats,
 };
 use quickwit_storage::{
-    DiskSizedCache, MemorySizedCache, QuickwitCache, SplitCache, StorageCache, StorageResolver,
-    TieredSizedCache,
+    DiskSizedCache, DownloadCounters, MemorySizedCache, QuickwitCache, SplitCache, StorageCache,
+    StorageResolver, TieredSizedCache,
 };
 use tantivy::aggregation::AggregationLimitsGuard;
 
@@ -226,11 +226,15 @@ impl SearchService for SearchServiceImpl {
         fetch_docs_request: FetchDocsRequest,
     ) -> crate::Result<FetchDocsResponse> {
         let index_uri = Uri::from_str(&fetch_docs_request.index_uri)?;
-        let storage = self.storage_resolver.resolve(&index_uri).await?;
+        let download_counters = Arc::new(DownloadCounters::default());
+        let storage = self
+            .storage_resolver
+            .resolve_with_download_counters(&index_uri, download_counters.clone())
+            .await?;
         let snippet_request_opt: Option<&SnippetRequest> =
             fetch_docs_request.snippet_request.as_ref();
         let doc_mapper = deserialize_doc_mapper(&fetch_docs_request.doc_mapper)?;
-        let fetch_docs_response = fetch_docs(
+        let mut fetch_docs_response = fetch_docs(
             self.searcher_context.clone(),
             fetch_docs_request.partial_hits,
             storage,
@@ -240,7 +244,11 @@ impl SearchService for SearchServiceImpl {
         )
         .detect_slow_poll("fetch_docs_service")
         .await?;
-
+        let (download_num_bytes, download_num_requests) = download_counters.snapshot();
+        fetch_docs_response.storage_download_stats = Some(StorageDownloadStats {
+            download_num_bytes,
+            download_num_requests,
+        });
         Ok(fetch_docs_response)
     }
 
@@ -380,7 +388,8 @@ pub(crate) async fn scroll(
     }
 
     // Fetch the actual documents.
-    let hits: Vec<Hit> = fetch_docs_phase(
+    // Scroll pages are not logged like root searches, so their reads are not reported.
+    let (hits, _fetch_docs_download_stats): (Vec<Hit>, _) = fetch_docs_phase(
         &scroll_context.indexes_metas_for_leaf_search,
         &partial_hits[..],
         &scroll_context.split_metadatas[..],
@@ -414,6 +423,9 @@ pub(crate) async fn scroll(
         failed_splits: scroll_context.failed_splits,
         num_successful_splits: scroll_context.num_successful_splits,
         splits_by_outcome: scroll_context.splits_by_outcome,
+        // Not reported: a page reads for its fetch docs, and for a new batch of hits when the
+        // cached ones run out, but scroll pages are not logged like root searches.
+        storage_download_stats: None,
     })
 }
 /// [`SearcherContext`] provides a common set of variables
