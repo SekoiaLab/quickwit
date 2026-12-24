@@ -1311,12 +1311,17 @@ pub(crate) struct LeafSearchStats {
 }
 
 impl LeafSearchStats {
-    /// Records a split searched successfully. A split answered by the partial result cache or by
-    /// its metadata has no `resource_stats`: it costs nothing.
+    /// Records a split that was searched, whether or not its result can then be merged. A split
+    /// answered by the partial result cache or by its metadata has no `resource_stats`: it costs
+    /// nothing.
     pub(crate) fn add_searched_split(&mut self, resource_stats: Option<ResourceStats>) {
         self.num_attempted_splits += 1;
-        self.num_successful_splits += 1;
         merge_resource_stats(&resource_stats, &mut self.resource_stats);
+    }
+
+    /// Records a searched split whose result was merged.
+    pub(crate) fn add_successful_split(&mut self) {
+        self.num_successful_splits += 1;
     }
 
     pub(crate) fn add_failed_split(&mut self, split_error: SplitSearchError) {

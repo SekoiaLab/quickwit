@@ -1716,6 +1716,40 @@ struct SplitResults {
     stats: LeafSearchStats,
 }
 
+impl SplitResults {
+    /// Adds the outcome of the search of a split. `Ok(None)` is a split pruned after warmup.
+    fn add_split_search(
+        &mut self,
+        split_id: &str,
+        split_search_res: crate::Result<Option<SplitSearchOutput>>,
+    ) {
+        match split_search_res {
+            Ok(Some(SplitSearchOutput {
+                result,
+                resource_stats,
+            })) => {
+                // The split was searched even if its result cannot be merged: it counts as
+                // attempted, with what it cost.
+                self.stats.add_searched_split(resource_stats);
+                match self.collector.add_result(result) {
+                    Ok(()) => self.stats.add_successful_split(),
+                    Err(err) => self.stats.add_failed_split(SplitSearchError {
+                        split_id: split_id.to_string(),
+                        error: format!("Error parsing aggregation result: {err}"),
+                        retryable_error: true,
+                    }),
+                }
+            }
+            Ok(None) => {}
+            Err(err) => self.stats.add_failed_split(SplitSearchError {
+                split_id: split_id.to_string(),
+                error: format!("{err}"),
+                retryable_error: true,
+            }),
+        }
+    }
+}
+
 struct LeafSearchContext {
     searcher_context: Arc<SearcherContext>,
     split_outcome_counters: Arc<SplitSearchOutcomeCounters>,
@@ -1757,27 +1791,8 @@ async fn leaf_search_single_split_wrapper(
     }
 
     let mut split_results = ctx.split_results.lock().unwrap();
-    let SplitResults { collector, stats } = &mut *split_results;
-    match leaf_search_single_split_opt_res {
-        Ok(Some(SplitSearchOutput {
-            result,
-            resource_stats,
-        })) => match collector.add_result(result) {
-            Ok(()) => stats.add_searched_split(resource_stats),
-            Err(err) => stats.add_failed_split(SplitSearchError {
-                split_id: split.split_id.clone(),
-                error: format!("Error parsing aggregation result: {err}"),
-                retryable_error: true,
-            }),
-        },
-        Ok(None) => {}
-        Err(err) => stats.add_failed_split(SplitSearchError {
-            split_id: split.split_id.clone(),
-            error: format!("{err}"),
-            retryable_error: true,
-        }),
-    }
-    if let Some(last_hit) = collector.peek_worst_hit() {
+    split_results.add_split_search(&split.split_id, leaf_search_single_split_opt_res);
+    if let Some(last_hit) = split_results.collector.peek_worst_hit() {
         // TODO: we could use the RWLock instead and read the value instead of updating it
         // unconditionally.
         ctx.split_filter
@@ -1811,6 +1826,63 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_split_results_add_split_search() {
+        let request = SearchRequest {
+            max_hits: 10,
+            aggregation_request: Some(
+                r#"{"num_traces":20,"trace_id_field_name":"trace_id","span_timestamp_field_name":"span_start_timestamp_nanos"}"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let collector = make_merge_collector(&request, Default::default()).unwrap();
+        let mut split_results = SplitResults {
+            collector: IncrementalCollector::new(collector),
+            stats: LeafSearchStats::default(),
+        };
+        let resource_stats = ResourceStats {
+            cpu_microsecs: 100,
+            ..Default::default()
+        };
+        split_results.add_split_search(
+            "merged",
+            Ok(Some(SplitSearchOutput {
+                result: PartialLeafSearchResponse {
+                    num_hits: 1,
+                    ..Default::default()
+                },
+                resource_stats: Some(resource_stats),
+            })),
+        );
+        // An aggregation result that cannot be parsed fails the merge.
+        split_results.add_split_search(
+            "not_mergeable",
+            Ok(Some(SplitSearchOutput {
+                result: PartialLeafSearchResponse {
+                    intermediate_aggregation_result: Some(vec![0xff; 16]),
+                    ..Default::default()
+                },
+                resource_stats: Some(resource_stats),
+            })),
+        );
+        split_results.add_split_search("pruned", Ok(None));
+        split_results.add_split_search("failed", Err(SearchError::Internal("error".to_string())));
+
+        let leaf_response = split_results
+            .stats
+            .into_leaf_response(PartialLeafSearchResponse::default());
+        assert_eq!(leaf_response.num_attempted_splits, 2);
+        assert_eq!(leaf_response.num_successful_splits, 1);
+        let failed_split_ids: Vec<&str> = leaf_response
+            .failed_splits
+            .iter()
+            .map(|split_error| split_error.split_id.as_str())
+            .collect();
+        assert_eq!(failed_split_ids, ["not_mergeable", "failed"]);
+        assert_eq!(leaf_response.resource_stats.unwrap().cpu_microsecs, 200);
+    }
 
     #[tokio::test]
     async fn test_configure_storage_retries_skips_storages_applying_a_policy() {
