@@ -64,12 +64,12 @@ expected:
   _all:
     primaries:
       docs:
-        count: 104
+        count: 105
     total:
       segments:
         count: 3
       docs:
-        count: 104
+        count: 105
   indices:
     gharchive:
       primaries:

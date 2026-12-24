@@ -48,3 +48,40 @@ expected:
   hits:
     total:
       value: 0
+---
+# `*` matches newlines
+endpoint: "simple_es_compat/_search"
+json:
+  query:
+    wildcard:
+      keyword_text:
+        value: "*needle*"
+expected:
+  hits:
+    total:
+      value: 1
+---
+# `*` matches newlines in a case insensitive query
+endpoint: "simple_es_compat/_search"
+json:
+  query:
+    wildcard:
+      keyword_text:
+        value: "*NEEDLE*"
+        case_insensitive: true
+expected:
+  hits:
+    total:
+      value: 1
+---
+# `?` matches a newline
+endpoint: "simple_es_compat/_search"
+json:
+  query:
+    wildcard:
+      keyword_text:
+        value: "first line??{needle}?last line"
+expected:
+  hits:
+    total:
+      value: 1

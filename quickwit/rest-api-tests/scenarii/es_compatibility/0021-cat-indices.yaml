@@ -27,7 +27,7 @@ expected:
 - index: otel-traces-v0_9
   docs.count: '0'
 - index: simple_es_compat
-  docs.count: '2'
+  docs.count: '3'
 ---
 method: [GET]
 engines:
