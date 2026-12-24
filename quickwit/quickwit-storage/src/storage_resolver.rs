@@ -27,7 +27,8 @@ use crate::GoogleCloudStorageFactory;
 use crate::local_file_storage::LocalFileStorageFactory;
 use crate::ram_storage::RamStorageFactory;
 use crate::{
-    S3CompatibleObjectStorageFactory, S3NodeOptions, Storage, StorageFactory, StorageResolverError,
+    DownloadCounters, S3CompatibleObjectStorageFactory, S3NodeOptions, Storage, StorageFactory,
+    StorageResolverError,
 };
 
 /// Returns the [`Storage`] instance associated with the protocol of a URI. The actual creation of
@@ -52,6 +53,23 @@ impl StorageResolver {
 
     /// Resolves the given URI.
     pub async fn resolve(&self, uri: &Uri) -> Result<Arc<dyn Storage>, StorageResolverError> {
+        self.storage_factory(uri)?.resolve(uri).await
+    }
+
+    /// Resolves the given URI into a storage that records the reads it sends in
+    /// `download_counters`, if its backend counts them: only S3 and RAM do (see
+    /// [`DownloadCounters`]).
+    pub async fn resolve_with_download_counters(
+        &self,
+        uri: &Uri,
+        download_counters: Arc<DownloadCounters>,
+    ) -> Result<Arc<dyn Storage>, StorageResolverError> {
+        self.storage_factory(uri)?
+            .resolve_with_download_counters(uri, download_counters)
+            .await
+    }
+
+    fn storage_factory(&self, uri: &Uri) -> Result<&dyn StorageFactory, StorageResolverError> {
         let backend = match uri.protocol() {
             Protocol::Azure => StorageBackend::Azure,
             Protocol::File => StorageBackend::File,
@@ -70,8 +88,7 @@ impl StorageResolver {
             let message = format!("no storage factory is registered for {}", uri.protocol());
             StorageResolverError::UnsupportedBackend(message)
         })?;
-        let storage = storage_factory.resolve(uri).await?;
-        Ok(storage)
+        Ok(storage_factory.as_ref())
     }
 
     /// Creates and returns a default [`StorageResolver`] with the default storage configuration for

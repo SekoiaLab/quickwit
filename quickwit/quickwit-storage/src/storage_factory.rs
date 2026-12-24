@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use quickwit_common::uri::Uri;
 use quickwit_config::StorageBackend;
 
-use crate::{Storage, StorageResolverError};
+use crate::{DownloadCounters, Storage, StorageResolverError};
 
 /// A storage factory builds a [`Storage`] object for a target [`StorageBackend`] from a
 /// [`Uri`].
@@ -30,6 +30,20 @@ pub trait StorageFactory: Send + Sync + 'static {
 
     /// Returns the appropriate [`Storage`] object for the URI.
     async fn resolve(&self, uri: &Uri) -> Result<Arc<dyn Storage>, StorageResolverError>;
+
+    /// Like [`Self::resolve`], but the storage records the reads it sends in `download_counters`
+    /// (see [`DownloadCounters`]). The storage returned is only used by the caller: two resolves
+    /// never share counters.
+    ///
+    /// Only the S3 and RAM backends count their reads. The others use this default, which leaves
+    /// the counters untouched.
+    async fn resolve_with_download_counters(
+        &self,
+        uri: &Uri,
+        _download_counters: Arc<DownloadCounters>,
+    ) -> Result<Arc<dyn Storage>, StorageResolverError> {
+        self.resolve(uri).await
+    }
 }
 
 /// A storage factory for handling unsupported or unavailable storage backends.

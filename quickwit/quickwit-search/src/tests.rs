@@ -17,18 +17,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::vec;
 
 use assert_json_diff::{assert_json_eq, assert_json_include};
-use quickwit_config::SearcherConfig;
+use quickwit_config::{SearcherConfig, StorageBackend};
 use quickwit_doc_mapper::DocMapper;
 use quickwit_doc_mapper::tag_pruning::extract_tags_from_query;
 use quickwit_indexing::TestSandbox;
 use quickwit_opentelemetry::otlp::TraceId;
 use quickwit_proto::search::{
     CountHits, LeafListTermsResponse, ListTermsRequest, PartialHit, SearchRequest, SortByValue,
-    SortDatetimeFormat, SortField, SortOrder, SortValue,
+    SortDatetimeFormat, SortField, SortOrder, SortValue, SplitIdAndFooterOffsets,
+    StorageDownloadStats,
 };
 use quickwit_query::query_ast::{
     QueryAst, qast_helper, qast_json_helper, query_ast_from_user_text,
 };
+use quickwit_storage::{DownloadCounters, ReadCountingStorageFactory, StorageResolver};
 use serde_json::{Value as JsonValue, json};
 use tantivy::Term;
 use tantivy::schema::OwnedValue as TantivyValue;
@@ -2903,6 +2905,171 @@ async fn test_single_node_splits_by_outcome() -> anyhow::Result<()> {
     assert_eq!(outcomes.processed_from_metadata, 1);
     assert_eq!(outcomes.processed, 2);
     assert_eq!(outcomes.pruned_before_warmup, 0);
+
+    test_sandbox.assert_quit().await;
+    Ok(())
+}
+
+/// The test sandbox stores its splits in RAM, whose storage doesn't count its reads: this resolver
+/// counts them.
+fn read_counting_storage_resolver(test_sandbox: &TestSandbox) -> StorageResolver {
+    StorageResolver::builder()
+        .register(ReadCountingStorageFactory::new(
+            StorageBackend::Ram,
+            test_sandbox.storage_resolver(),
+        ))
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_single_node_storage_download_stats() -> anyhow::Result<()> {
+    let index_id = "test-storage-download-stats";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &["body"]).await?;
+    test_sandbox
+        .add_documents(vec![json!({"body": "doc 1"}), json!({"body": "doc 2"})])
+        .await?;
+    test_sandbox
+        .add_documents(vec![json!({"body": "doc 3"})])
+        .await?;
+
+    // Like `single_node_search`, but the searcher context, and therefore its caches, is shared by
+    // the searches below.
+    let socket_addr = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), 7280u16);
+    let searcher_pool = SearcherPool::default();
+    let cluster_client = ClusterClient::new(SearchJobPlacer::new(searcher_pool.clone()));
+    let searcher_context = Arc::new(SearcherContext::new(SearcherConfig::default(), None, None));
+    let search_service = Arc::new(SearchServiceImpl::new(
+        test_sandbox.metastore(),
+        read_counting_storage_resolver(&test_sandbox),
+        cluster_client.clone(),
+        searcher_context.clone(),
+    ));
+    searcher_pool.insert(
+        socket_addr,
+        SearchServiceClient::from_service(search_service, socket_addr),
+    );
+    let search_request = SearchRequest {
+        index_id_patterns: vec![index_id.to_string()],
+        query_ast: qast_json_helper("doc", &["body"]),
+        max_hits: 10,
+        ..Default::default()
+    };
+
+    // A cold search reads the splits from the storage.
+    let response = root_search(
+        &searcher_context,
+        search_request.clone(),
+        test_sandbox.metastore(),
+        &cluster_client,
+    )
+    .await?;
+    assert_eq!(response.num_hits, 3);
+    let download_stats = response.storage_download_stats.unwrap();
+    assert!(download_stats.download_num_requests >= 2);
+    assert!(download_stats.download_num_bytes > 0);
+
+    // The same search is answered by the partial result cache: the only reads left are the ones
+    // that fetch the hits, one doc store block per split.
+    let response = root_search(
+        &searcher_context,
+        search_request,
+        test_sandbox.metastore(),
+        &cluster_client,
+    )
+    .await?;
+    assert_eq!(response.num_hits, 3);
+    assert_eq!(response.splits_by_outcome.unwrap().cache_hit, 2);
+    let download_stats = response.storage_download_stats.unwrap();
+    assert_eq!(download_stats.download_num_requests, 2);
+    assert!(download_stats.download_num_bytes > 0);
+
+    // A count answered from the split metadata reads nothing, and reports it as zero reads.
+    let response = root_search(
+        &searcher_context,
+        SearchRequest {
+            index_id_patterns: vec![index_id.to_string()],
+            query_ast: serde_json::to_string(&QueryAst::MatchAll).unwrap(),
+            max_hits: 0,
+            count_hits: CountHits::CountAll as i32,
+            ..Default::default()
+        },
+        test_sandbox.metastore(),
+        &cluster_client,
+    )
+    .await?;
+    assert_eq!(response.num_hits, 3);
+    assert_eq!(
+        response.splits_by_outcome.unwrap().processed_from_metadata,
+        2
+    );
+    assert_eq!(
+        response.storage_download_stats,
+        Some(StorageDownloadStats::default())
+    );
+
+    test_sandbox.assert_quit().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_leaf_search_counts_storage_reads_of_failed_splits() -> anyhow::Result<()> {
+    let index_id = "test-storage-reads-of-failed-splits";
+    let doc_mapping_yaml = r#"
+            field_mappings:
+              - name: body
+                type: text
+        "#;
+    let test_sandbox = TestSandbox::create(index_id, doc_mapping_yaml, "{}", &["body"]).await?;
+    test_sandbox
+        .add_documents(vec![json!({"body": "doc 1"})])
+        .await?;
+    let split = test_sandbox
+        .metastore()
+        .list_splits(ListSplitsRequest::try_from_index_uid(test_sandbox.index_uid()).unwrap())
+        .await?
+        .collect_splits()
+        .await?
+        .into_iter()
+        .next()
+        .unwrap();
+    // The split file does not exist: the split search fails on its first storage read.
+    let missing_split = SplitIdAndFooterOffsets {
+        split_id: "missing-split".to_string(),
+        ..extract_split_and_footer_offsets(&split.split_metadata)
+    };
+    let download_counters = Arc::new(DownloadCounters::default());
+    let index_storage = read_counting_storage_resolver(&test_sandbox)
+        .resolve_with_download_counters(test_sandbox.storage().uri(), download_counters.clone())
+        .await?;
+    let searcher_context = Arc::new(SearcherContext::new(SearcherConfig::default(), None, None));
+    let agg_limits = searcher_context.get_aggregation_limits();
+
+    let leaf_response = single_doc_mapping_leaf_search(
+        searcher_context,
+        Arc::new(SearchRequest {
+            index_id_patterns: vec![index_id.to_string()],
+            query_ast: qast_json_helper("doc", &["body"]),
+            max_hits: 10,
+            ..Default::default()
+        }),
+        index_storage,
+        vec![missing_split],
+        test_sandbox.doc_mapper(),
+        agg_limits,
+        1.0,
+        QueryRemainingCost::new(0),
+    )
+    .await?;
+
+    assert_eq!(leaf_response.failed_splits.len(), 1);
+    // The read of the failed split went through the storage, which counted it.
+    assert_eq!(download_counters.snapshot(), (0, 1));
 
     test_sandbox.assert_quit().await;
     Ok(())

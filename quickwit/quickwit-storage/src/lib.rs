@@ -27,6 +27,7 @@
 //! The `BundleStorage` bundles together multiple files into a single file.
 mod cache;
 mod debouncer;
+mod download_counters;
 mod file_descriptor_cache;
 mod metrics;
 mod metrics_wrappers;
@@ -68,6 +69,9 @@ pub use self::cache::{
     ByteRangeCache, DiskSizedCache, MemorySizedCache, QuickwitCache, StorageCache,
     TieredSizedCache, wrap_storage_with_cache,
 };
+pub use self::download_counters::DownloadCounters;
+#[cfg(any(test, feature = "testsuite"))]
+pub use self::download_counters::ReadCountingStorageFactory;
 pub use self::local_file_storage::{LocalFileStorage, LocalFileStorageFactory};
 #[cfg(feature = "azure")]
 pub use self::object_storage::{AzureBlobStorage, AzureBlobStorageFactory};

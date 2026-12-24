@@ -37,6 +37,7 @@ use quickwit_proto::search::{
     FetchDocsRequest, FetchDocsResponse, Hit, LeafHit, LeafRequestRef, LeafSearchRequest,
     LeafSearchResponse, PartialHit, SearchPlanResponse, SearchRequest, SearchResponse,
     SnippetRequest, SortDatetimeFormat, SortField, SortOrder, SortValue, SplitIdAndFooterOffsets,
+    StorageDownloadStats,
 };
 use quickwit_proto::types::{DocMappingUid, IndexUid, SplitId};
 use quickwit_query::query_ast::{
@@ -786,6 +787,7 @@ pub fn get_count_from_metadata(split_metadatas: &[SplitMetadata]) -> Vec<LeafSea
             num_successful_splits: 1,
             intermediate_aggregation_result: None,
             resource_stats: None,
+            storage_download_stats: None,
             splits_by_outcome: Some(quickwit_proto::search::SplitsByOutcome {
                 processed_from_metadata: 1,
                 ..Default::default()
@@ -907,6 +909,11 @@ pub(crate) async fn search_partial_hits_phase(
     if leaf_search_response.splits_by_outcome.is_none() {
         leaf_search_response.splits_by_outcome = Some(Default::default());
     }
+    // No stats means that no leaf read any split, e.g. when every split was answered from its
+    // metadata: report it as zero reads.
+    if leaf_search_response.storage_download_stats.is_none() {
+        leaf_search_response.storage_download_stats = Some(Default::default());
+    }
 
     Ok(leaf_search_response)
 }
@@ -928,7 +935,7 @@ pub(crate) async fn fetch_docs_phase(
     split_metadatas: &[SplitMetadata],
     search_request: &SearchRequest,
     cluster_client: &ClusterClient,
-) -> crate::Result<Vec<Hit>> {
+) -> crate::Result<(Vec<Hit>, Option<StorageDownloadStats>)> {
     let snippet_request: Option<SnippetRequest> = get_snippet_request(search_request);
     let hit_order: HashMap<(String, u32, u32), usize> = partial_hits
         .iter()
@@ -962,6 +969,11 @@ pub(crate) async fn fetch_docs_phase(
         }
     }
     let fetch_docs_responses: Vec<FetchDocsResponse> = try_join_all(fetch_docs_tasks).await?;
+    let download_stats = crate::merge_storage_download_stats_it(
+        fetch_docs_responses
+            .iter()
+            .map(|response| response.storage_download_stats),
+    );
 
     // Merge the fetched docs.
     let leaf_hits = fetch_docs_responses
@@ -1002,7 +1014,7 @@ pub(crate) async fn fetch_docs_phase(
         .map(|(_position, hit)| hit)
         .collect();
 
-    Ok(hits)
+    Ok((hits, download_stats))
 }
 
 fn build_hit_with_position(
@@ -1096,7 +1108,7 @@ async fn root_search_aux(
     .detect_slow_poll("root_search:partial_hits_phase")
     .await?;
 
-    let hits = fetch_docs_phase(
+    let (hits, fetch_docs_download_stats) = fetch_docs_phase(
         indexes_metas_for_leaf_search,
         &first_phase_result.partial_hits,
         &split_metadatas[..],
@@ -1127,6 +1139,10 @@ async fn root_search_aux(
         failed_splits: first_phase_result.failed_splits,
         num_successful_splits: first_phase_result.num_successful_splits,
         splits_by_outcome: first_phase_result.splits_by_outcome,
+        storage_download_stats: crate::merge_storage_download_stats_it([
+            first_phase_result.storage_download_stats,
+            fetch_docs_download_stats,
+        ]),
     })
 }
 
@@ -1363,6 +1379,8 @@ fn record_request_span(search_request: &SearchRequest) -> tracing::Span {
         targeted_splits_bytes = tracing::field::Empty,
         num_targeted_splits = tracing::field::Empty,
         query_complexity_factor = tracing::field::Empty,
+        dl_num_bytes = tracing::field::Empty,
+        dl_num_reqs = tracing::field::Empty,
     );
     if let Some(agg) = search_request.aggregation_request.as_ref() {
         record_all!(span, agg = %agg);
@@ -2939,6 +2957,7 @@ mod tests {
         mock_search_service_2.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -2960,6 +2979,7 @@ mod tests {
         mock_search_service_1.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3031,6 +3051,7 @@ mod tests {
         mock_search_service.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3102,6 +3123,7 @@ mod tests {
         mock_search_service_1.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3120,6 +3142,7 @@ mod tests {
         mock_search_service_2.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3205,6 +3228,7 @@ mod tests {
         mock_search_service_1.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3292,6 +3316,7 @@ mod tests {
         mock_search_service_1.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3332,6 +3357,7 @@ mod tests {
         mock_search_service_2.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3472,6 +3498,7 @@ mod tests {
         mock_search_service_1.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3512,6 +3539,7 @@ mod tests {
         mock_search_service_2.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3627,6 +3655,7 @@ mod tests {
         mock_search_service.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3750,6 +3779,7 @@ mod tests {
         mock_search_service_1.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3776,6 +3806,7 @@ mod tests {
         mock_search_service_2.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3871,6 +3902,7 @@ mod tests {
         mock_search_service_1.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3912,6 +3944,7 @@ mod tests {
         mock_search_service_2.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -3994,6 +4027,7 @@ mod tests {
         mock_search_service.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -4124,6 +4158,7 @@ mod tests {
         mock_search_service_1.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -4214,6 +4249,7 @@ mod tests {
         mock_search_service_1.expect_fetch_docs().returning(
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -5141,6 +5177,7 @@ mod tests {
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 assert!(fetch_docs_req.partial_hits.len() <= MAX_HITS_PER_PAGE);
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -5150,6 +5187,7 @@ mod tests {
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 assert!(fetch_docs_req.partial_hits.len() <= MAX_HITS_PER_PAGE);
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -5342,6 +5380,7 @@ mod tests {
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 assert!(fetch_docs_req.partial_hits.len() <= MAX_HITS_PER_PAGE_LARGE);
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -5416,6 +5455,7 @@ mod tests {
             |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
                 assert!(fetch_docs_req.partial_hits.len() <= MAX_HITS_PER_PAGE_LARGE);
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             },
@@ -5609,6 +5649,7 @@ mod tests {
             })
             .returning(|fetch_docs_req| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             });
@@ -5728,6 +5769,7 @@ mod tests {
             .times(1)
             .returning(|fetch_docs_req| {
                 Ok(quickwit_proto::search::FetchDocsResponse {
+                    storage_download_stats: None,
                     hits: get_doc_for_fetch_req(fetch_docs_req),
                 })
             });

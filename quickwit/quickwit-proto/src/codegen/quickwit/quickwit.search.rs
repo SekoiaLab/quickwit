@@ -240,6 +240,9 @@ pub struct SearchResponse {
     /// Statistics on the split outcomes
     #[prost(message, optional, tag = "10")]
     pub splits_by_outcome: ::core::option::Option<SplitsByOutcome>,
+    /// Object storage reads issued by the leaf searches and the fetch docs of this request.
+    #[prost(message, optional, tag = "11")]
+    pub storage_download_stats: ::core::option::Option<StorageDownloadStats>,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -311,6 +314,17 @@ pub struct SplitsByOutcome {
     /// Cancelled during CPU processing (error or timeout)
     #[prost(uint64, tag = "9")]
     pub cancel_cpu: u64,
+}
+/// Reads that reached the object storage, below every cache layer.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StorageDownloadStats {
+    /// Bytes received, including the partial bodies of failed or timed-out attempts.
+    #[prost(uint64, tag = "1")]
+    pub download_num_bytes: u64,
+    /// Requests sent, one per attempt: retries and failed attempts count.
+    #[prost(uint64, tag = "2")]
+    pub download_num_requests: u64,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -496,6 +510,9 @@ pub struct LeafSearchResponse {
     /// Split outcome counters for all splits targeted by this leaf request.
     #[prost(message, optional, tag = "9")]
     pub splits_by_outcome: ::core::option::Option<SplitsByOutcome>,
+    /// Object storage reads issued for all splits targeted by this leaf request.
+    #[prost(message, optional, tag = "10")]
+    pub storage_download_stats: ::core::option::Option<StorageDownloadStats>,
 }
 /// The result of searching one split, or of merging several such results: the hits, their count
 /// and the aggregation, without the bookkeeping of a `LeafSearchResponse` (failed splits, split
@@ -553,6 +570,10 @@ pub struct FetchDocsResponse {
     /// List of complete hits.
     #[prost(message, repeated, tag = "1")]
     pub hits: ::prost::alloc::vec::Vec<LeafHit>,
+    /// Object storage reads issued to fetch the hits. When the response is streamed in batches, only
+    /// the first batch carries them.
+    #[prost(message, optional, tag = "2")]
+    pub storage_download_stats: ::core::option::Option<StorageDownloadStats>,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

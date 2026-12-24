@@ -46,6 +46,7 @@ use regex::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{info, instrument, warn};
 
+use crate::download_counters::DownloadRecorder;
 use crate::metrics::{STORAGE_METRICS, object_storage_get_slice_in_flight_guards};
 use crate::metrics_wrappers::{
     ActionLabel, DownloadKind, RequestMetricsWrapperExt, aws_retry_with_metrics,
@@ -115,6 +116,9 @@ pub struct S3CompatibleObjectStorage {
     /// Timeout of each attempt to download a slice. Like the assembly thread pool, it is set by
     /// the node that builds the storage (see [`Self::with_timeout_policy`]).
     timeout_policy: Option<StorageTimeoutPolicy>,
+    /// Records the GetObject attempts and the bytes of their bodies, see
+    /// [`crate::DownloadCounters`]. It is set by the resolve that builds the storage.
+    download_recorder: DownloadRecorder,
 }
 
 impl fmt::Debug for S3CompatibleObjectStorage {
@@ -224,6 +228,7 @@ impl S3CompatibleObjectStorage {
             encryption: s3_storage_config.encryption.clone(),
             assembly_thread_pool: None,
             timeout_policy: None,
+            download_recorder: DownloadRecorder::default(),
         })
     }
 
@@ -253,6 +258,14 @@ impl S3CompatibleObjectStorage {
     pub fn with_timeout_policy(self, timeout_policy: StorageTimeoutPolicy) -> Self {
         Self {
             timeout_policy: Some(timeout_policy),
+            ..self
+        }
+    }
+
+    /// Records the reads of the storage with `download_recorder`.
+    pub(crate) fn with_download_recorder(self, download_recorder: DownloadRecorder) -> Self {
+        Self {
+            download_recorder,
             ..self
         }
     }
@@ -648,6 +661,8 @@ impl S3CompatibleObjectStorage {
         range_opt: Option<Range<usize>>,
         admission: GetObjectAdmission,
     ) -> Result<GetObjectOutput, SdkError<GetObjectError>> {
+        // Every attempt counts, including the ones rejected by throttling.
+        self.download_recorder.record_request();
         let key = self.key(path);
         let range_str = range_opt.map(|range| format!("bytes={}-{}", range.start, range.end - 1));
 
@@ -704,6 +719,7 @@ impl S3CompatibleObjectStorage {
             get_object_output.body,
             download_kind,
             self.assembly_thread_pool.as_ref(),
+            &self.download_recorder,
         )
         .await
         // GET requests are idempotent, and a body error is a transport failure.
@@ -1144,6 +1160,7 @@ mod tests {
             encryption: None,
             assembly_thread_pool: None,
             timeout_policy: None,
+            download_recorder: DownloadRecorder::default(),
         };
         assert_eq!(
             s3_storage.relative_path("indexes/foo"),
@@ -1194,6 +1211,7 @@ mod tests {
             encryption: None,
             assembly_thread_pool: None,
             timeout_policy: None,
+            download_recorder: DownloadRecorder::default(),
         };
         let _ = s3_storage
             .bulk_delete(&[Path::new("foo"), Path::new("bar")])
@@ -1234,6 +1252,7 @@ mod tests {
             encryption: None,
             assembly_thread_pool: None,
             timeout_policy: None,
+            download_recorder: DownloadRecorder::default(),
         };
         let _ = s3_storage
             .bulk_delete(&[Path::new("foo"), Path::new("bar")])
@@ -1319,6 +1338,7 @@ mod tests {
             encryption: None,
             assembly_thread_pool: None,
             timeout_policy: None,
+            download_recorder: DownloadRecorder::default(),
         };
         let bulk_delete_error = s3_storage
             .bulk_delete(&[
@@ -1413,6 +1433,7 @@ mod tests {
             encryption: None,
             assembly_thread_pool: None,
             timeout_policy: None,
+            download_recorder: DownloadRecorder::default(),
         };
         s3_storage
             .put(Path::new("my-path"), Box::new(vec![1, 2, 3]))
@@ -1458,6 +1479,7 @@ mod tests {
             encryption: None,
             assembly_thread_pool: None,
             timeout_policy: None,
+            download_recorder: DownloadRecorder::default(),
         }
     }
 
@@ -1545,6 +1567,52 @@ mod tests {
             .unwrap();
         assert_eq!(slice.as_slice(), b"abcd");
         assert_eq!(client.actual_requests().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_s3_compatible_storage_counts_reads_from_spawned_tasks() {
+        let client = StaticReplayClient::new(vec![get_object_event(206, SdkBody::from("abcd"))]);
+        let download_counters = std::sync::Arc::new(crate::DownloadCounters::default());
+        let s3_storage = std::sync::Arc::new(
+            s3_storage_for_get_test(client)
+                .with_download_recorder(DownloadRecorder::new(download_counters.clone())),
+        );
+
+        tokio::spawn(async move { s3_storage.get_slice(Path::new("my-path"), 0..4).await })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(download_counters.snapshot(), (4, 1));
+    }
+
+    #[tokio::test]
+    async fn test_s3_compatible_storage_get_slice_counts_every_attempt() {
+        tokio::time::pause();
+        // A body that streams a few bytes, then stalls until the attempt times out.
+        let stalled_body = http_body_util::StreamBody::new(
+            futures::stream::iter(vec![Ok::<_, io::Error>(hyper::body::Frame::data(
+                Bytes::from_static(b"ab"),
+            ))])
+            .chain(futures::stream::pending()),
+        );
+        let client = StaticReplayClient::new(vec![
+            get_object_error_event(503, "SlowDown"),
+            get_object_event(206, SdkBody::from_body_1_x(stalled_body)),
+            get_object_event(206, SdkBody::from("abcd")),
+        ]);
+        let download_counters = std::sync::Arc::new(crate::DownloadCounters::default());
+        let s3_storage = s3_storage_for_get_test(client.clone())
+            .with_timeout_policy(timeout_policy(Duration::from_secs(2), 1))
+            .with_download_recorder(DownloadRecorder::new(download_counters.clone()));
+
+        let slice = s3_storage
+            .get_slice(Path::new("my-path"), 0..4)
+            .await
+            .unwrap();
+        assert_eq!(slice.as_slice(), b"abcd");
+        assert_eq!(client.actual_requests().count(), 3);
+        // The partial body of the timed-out attempt counts.
+        assert_eq!(download_counters.snapshot(), (2 + 4, 3));
     }
 
     #[tokio::test]
@@ -1738,6 +1806,7 @@ mod tests {
                 }),
                 assembly_thread_pool: None,
                 timeout_policy: None,
+                download_recorder: DownloadRecorder::default(),
             };
 
             let small_payload = vec![1u8; 100];
@@ -1841,6 +1910,7 @@ mod tests {
                 }),
                 assembly_thread_pool: None,
                 timeout_policy: None,
+                download_recorder: DownloadRecorder::default(),
             };
 
             // Test multipart upload with large payload that triggers multipart (15MB > 10MB

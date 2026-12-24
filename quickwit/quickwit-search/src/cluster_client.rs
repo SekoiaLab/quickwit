@@ -29,6 +29,7 @@ use crate::retry::search::LeafSearchRetryPolicy;
 use crate::retry::{DefaultRetryPolicy, RetryPolicy, retry_client};
 use crate::{
     SearchJobPlacer, SearchServiceClient, merge_resource_stats_it, merge_splits_by_outcome_it,
+    merge_storage_download_stats_it,
 };
 
 /// Maximum number of put requests emitted to perform a replicated given PUT KV.
@@ -300,6 +301,10 @@ fn merge_original_with_retry_leaf_search_response(
         original_response.splits_by_outcome,
         retry_response.splits_by_outcome,
     ]);
+    let storage_download_stats = merge_storage_download_stats_it([
+        original_response.storage_download_stats,
+        retry_response.storage_download_stats,
+    ]);
     Ok(LeafSearchResponse {
         intermediate_aggregation_result,
         num_hits: original_response.num_hits + retry_response.num_hits,
@@ -309,6 +314,7 @@ fn merge_original_with_retry_leaf_search_response(
             + retry_response.num_successful_splits,
         resource_stats,
         splits_by_outcome,
+        storage_download_stats,
     })
 }
 
@@ -413,7 +419,7 @@ mod tests {
         let mut mock_search_service = MockSearchService::new();
         mock_search_service.expect_fetch_docs().return_once(
             |_: quickwit_proto::search::FetchDocsRequest| {
-                Ok(quickwit_proto::search::FetchDocsResponse { hits: Vec::new() })
+                Ok(quickwit_proto::search::FetchDocsResponse::default())
             },
         );
         let searcher_pool = searcher_pool_for_test([("127.0.0.1:1001", mock_search_service)]);
@@ -442,7 +448,7 @@ mod tests {
         let mut mock_search_service_2 = MockSearchService::new();
         mock_search_service_2.expect_fetch_docs().return_once(
             |_: quickwit_proto::search::FetchDocsRequest| {
-                Ok(quickwit_proto::search::FetchDocsResponse { hits: Vec::new() })
+                Ok(quickwit_proto::search::FetchDocsResponse::default())
             },
         );
         let searcher_pool = searcher_pool_for_test([
