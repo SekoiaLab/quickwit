@@ -55,7 +55,7 @@ use tracing::*;
 use ulid::Ulid;
 
 use crate::collector::{
-    IncrementalCollector, LeafSearchStats, PartialLeafSearchResponseExt, make_collector_for_split,
+    IncrementalCollector, LeafSearchStats, assemble_leaf_response, make_collector_for_split,
     make_merge_collector, split_leaf_response,
 };
 use crate::cost::compute_split_query_cost;
@@ -1433,7 +1433,7 @@ pub async fn multi_index_leaf_search(
         .instrument(info_span!("incremental_merge_finalize"))
         .await
         .context("failed to merge split search responses")??;
-    Ok(result.into_leaf_response(stats))
+    Ok(assemble_leaf_response(result, stats))
 }
 
 async fn finalize_incremental_merge(
@@ -1651,7 +1651,7 @@ pub async fn single_doc_mapping_leaf_search(
             .split_outcome_counters
             .split_by_outcome(),
     );
-    Ok(result.into_leaf_response(stats))
+    Ok(assemble_leaf_response(result, stats))
 }
 
 #[derive(Copy, Clone)]
@@ -1873,7 +1873,7 @@ mod tests {
         split_results.add_split_search("failed", Err(SearchError::Internal("error".to_string())));
 
         let leaf_response =
-            PartialLeafSearchResponse::default().into_leaf_response(split_results.stats);
+            assemble_leaf_response(PartialLeafSearchResponse::default(), split_results.stats);
         assert_eq!(leaf_response.num_attempted_splits, 2);
         assert_eq!(leaf_response.num_successful_splits, 1);
         let failed_split_ids: Vec<&str> = leaf_response

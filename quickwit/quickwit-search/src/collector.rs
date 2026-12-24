@@ -1209,7 +1209,7 @@ pub(crate) fn merge_leaf_responses(
         })
         .collect();
     let result = collector.merge_fruits(results)?;
-    Ok(result.into_leaf_response(stats))
+    Ok(assemble_leaf_response(result, stats))
 }
 
 fn map_error(error: postcard::Error) -> TantivyError {
@@ -1320,29 +1320,25 @@ impl LeafSearchStats {
     }
 }
 
-/// Methods of [`PartialLeafSearchResponse`], which is generated in `quickwit-proto`.
-pub(crate) trait PartialLeafSearchResponseExt {
-    /// Assembles the leaf response of this result, with its `stats`.
-    fn into_leaf_response(self, stats: LeafSearchStats) -> LeafSearchResponse;
-}
-
-impl PartialLeafSearchResponseExt for PartialLeafSearchResponse {
-    fn into_leaf_response(self, stats: LeafSearchStats) -> LeafSearchResponse {
-        LeafSearchResponse {
-            num_hits: self.num_hits,
-            partial_hits: self.partial_hits,
-            intermediate_aggregation_result: self.intermediate_aggregation_result,
-            failed_splits: stats.failed_splits,
-            num_attempted_splits: stats.num_attempted_splits,
-            num_successful_splits: stats.num_successful_splits,
-            resource_stats: stats.resource_stats,
-            splits_by_outcome: stats.splits_by_outcome,
-        }
+/// Assembles the leaf response of `result`, with its `stats`.
+pub(crate) fn assemble_leaf_response(
+    result: PartialLeafSearchResponse,
+    stats: LeafSearchStats,
+) -> LeafSearchResponse {
+    LeafSearchResponse {
+        num_hits: result.num_hits,
+        partial_hits: result.partial_hits,
+        intermediate_aggregation_result: result.intermediate_aggregation_result,
+        failed_splits: stats.failed_splits,
+        num_attempted_splits: stats.num_attempted_splits,
+        num_successful_splits: stats.num_successful_splits,
+        resource_stats: stats.resource_stats,
+        splits_by_outcome: stats.splits_by_outcome,
     }
 }
 
 /// Splits a leaf response into its result and its stats, the inverse of
-/// [`PartialLeafSearchResponseExt::into_leaf_response`].
+/// [`assemble_leaf_response`].
 pub(crate) fn split_leaf_response(
     leaf_response: LeafSearchResponse,
 ) -> (PartialLeafSearchResponse, LeafSearchStats) {
