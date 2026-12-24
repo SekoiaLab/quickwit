@@ -5282,6 +5282,123 @@ mod tests {
         );
     }
 
+    /// The splits outcomes of a scroll describe how its total number of hits was counted, by the
+    /// first page: the leaf searches that load the next batches of hits must not replace them.
+    #[tokio::test]
+    async fn test_scroll_pages_keep_the_splits_outcomes_of_the_first_page() {
+        let mut mock_metastore = MockMetastoreService::new();
+        let index_metadata = IndexMetadata::for_test("test-index-1", "ram:///test-index-1");
+        let index_uid = index_metadata.index_uid.clone();
+        mock_metastore
+            .expect_list_indexes_metadata()
+            .returning(move |_index_ids_query| {
+                Ok(ListIndexesMetadataResponse::for_test(vec![
+                    index_metadata.clone(),
+                ]))
+            });
+        mock_metastore
+            .expect_list_splits()
+            .returning(move |_filter| {
+                let splits = vec![
+                    MockSplitBuilder::new("split1")
+                        .with_index_uid(&index_uid)
+                        .build(),
+                ];
+                let splits_response = ListSplitsResponse::try_from_splits(splits).unwrap();
+                Ok(ServiceStream::from(vec![Ok(splits_response)]))
+            });
+        let mut mock_search_service = MockSearchService::new();
+        mock_search_service.expect_leaf_search().returning(
+            |req: quickwit_proto::search::LeafSearchRequest| {
+                let search_req = req.search_request.unwrap();
+                if search_req.search_after.is_none() {
+                    // The first page counts all the hits of the split.
+                    Ok(LeafSearchResponse {
+                        num_hits: 3,
+                        partial_hits: (0..3)
+                            .rev()
+                            .map(|doc_id| mock_partial_hit("split1", doc_id as u64, doc_id))
+                            .collect(),
+                        num_successful_splits: 1,
+                        splits_by_outcome: Some(quickwit_proto::search::SplitsByOutcome {
+                            processed: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                } else {
+                    // Loading the next batch only looks for hits after the last one: the split
+                    // has none left and is pruned.
+                    Ok(LeafSearchResponse {
+                        splits_by_outcome: Some(quickwit_proto::search::SplitsByOutcome {
+                            pruned_before_warmup: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                }
+            },
+        );
+        let kv: Arc<RwLock<HashMap<Vec<u8>, Vec<u8>>>> = Default::default();
+        let kv_clone = kv.clone();
+        mock_search_service
+            .expect_put_kv()
+            .returning(move |put_kv_req| {
+                kv_clone
+                    .write()
+                    .unwrap()
+                    .insert(put_kv_req.key, put_kv_req.payload);
+            });
+        mock_search_service
+            .expect_get_kv()
+            .returning(move |get_kv_req| kv.read().unwrap().get(&get_kv_req.key).cloned());
+        mock_search_service.expect_fetch_docs().returning(
+            |fetch_docs_req: quickwit_proto::search::FetchDocsRequest| {
+                Ok(quickwit_proto::search::FetchDocsResponse {
+                    hits: get_doc_for_fetch_req(fetch_docs_req),
+                    storage_download_stats: None,
+                })
+            },
+        );
+        let searcher_pool = searcher_pool_for_test([("127.0.0.1:1001", mock_search_service)]);
+        let cluster_client = ClusterClient::new(SearchJobPlacer::new(searcher_pool));
+        let searcher_context = SearcherContext::for_test();
+
+        let search_request = quickwit_proto::search::SearchRequest {
+            index_id_patterns: vec!["test-index-1".to_string()],
+            query_ast: qast_json_helper("test", &["body"]),
+            max_hits: 2,
+            scroll_ttl_secs: Some(60),
+            ..Default::default()
+        };
+        let first_page = root_search(
+            &searcher_context,
+            search_request,
+            MetastoreServiceClient::from_mock(mock_metastore),
+            &cluster_client,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first_page.hits.len(), 2);
+        let first_page_splits_by_outcome = first_page.splits_by_outcome.unwrap();
+        assert_eq!(first_page_splits_by_outcome.pruned_before_warmup, 0);
+
+        // Only one cached hit is left for the second page: it loads the next batch.
+        let scroll_req = ScrollRequest {
+            scroll_id: first_page.scroll_id.unwrap(),
+            scroll_ttl_secs: Some(60),
+        };
+        let second_page = crate::service::scroll(scroll_req, &cluster_client, &searcher_context)
+            .await
+            .unwrap();
+        assert_eq!(second_page.hits.len(), 1);
+        assert_eq!(second_page.num_hits, 3);
+        assert_eq!(
+            second_page.splits_by_outcome,
+            Some(first_page_splits_by_outcome)
+        );
+    }
+
     #[tokio::test]
     async fn test_root_search_with_scroll_large_page() {
         let mut mock_metastore = MockMetastoreService::new();
