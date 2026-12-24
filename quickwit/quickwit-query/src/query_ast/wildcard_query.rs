@@ -102,8 +102,9 @@ fn sub_query_parts_to_regex(
                 }
                 Ok(Cow::Owned(regex::escape(&expected_token)))
             }
-            SubQuery::Wildcard => Ok(Cow::Borrowed(".*")),
-            SubQuery::QuestionMark => Ok(Cow::Borrowed(".")),
+            // `(?s:.)` also matches newlines, which `.` alone doesn't.
+            SubQuery::Wildcard => Ok(Cow::Borrowed("(?s:.)*")),
+            SubQuery::QuestionMark => Ok(Cow::Borrowed("(?s:.)")),
         })
         .collect::<Result<String, _>>()
 }
@@ -271,7 +272,7 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "MyString Wh1ch.a\\.nOrMal Tokenizer would.*cut");
+            assert_eq!(regex, "MyString Wh1ch(?s:.)a\\.nOrMal Tokenizer would(?s:.)*cut");
             assert!(path.is_none());
         }
 
@@ -290,7 +291,7 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "mystring wh1ch.a\\.normal tokenizer would.*cut");
+            assert_eq!(regex, "mystring wh1ch(?s:.)a\\.normal tokenizer would(?s:.)*cut");
             assert!(path.is_none());
         }
     }
@@ -357,7 +358,7 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "MyString Wh1ch.a\\.nOrMal Tokenizer would.*cut");
+            assert_eq!(regex, "MyString Wh1ch(?s:.)a\\.nOrMal Tokenizer would(?s:.)*cut");
             assert_eq!(path.unwrap().0, "Inner\u{1}Fie*ld\0s".as_bytes());
         }
 
@@ -376,7 +377,7 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "mystring wh1ch.a\\.normal tokenizer would.*cut");
+            assert_eq!(regex, "mystring wh1ch(?s:.)a\\.normal tokenizer would(?s:.)*cut");
             assert_eq!(path.unwrap().0, "Inner\u{1}Fie*ld\0s".as_bytes());
         }
     }
@@ -419,7 +420,7 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "(?i)MyString Wh1ch.a\\.nOrMal Tokenizer would.*cut");
+            assert_eq!(regex, "(?i)MyString Wh1ch(?s:.)a\\.nOrMal Tokenizer would(?s:.)*cut");
             assert!(path.is_none());
         }
 
@@ -438,7 +439,7 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "(?i)mystring wh1ch.a\\.normal tokenizer would.*cut");
+            assert_eq!(regex, "(?i)mystring wh1ch(?s:.)a\\.normal tokenizer would(?s:.)*cut");
             assert!(path.is_none());
         }
     }
@@ -458,7 +459,7 @@ mod tests {
         for tokenizer in ["raw", "whitespace"] {
             let schema = single_text_field_schema("text_field", tokenizer);
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "1234.*5678");
+            assert_eq!(regex, "1234(?s:.)*5678");
             assert!(path.is_none());
         }
     }
@@ -476,7 +477,7 @@ mod tests {
         let tokenizer_manager = create_default_quickwit_tokenizer_manager();
         let schema = single_text_field_schema("text_field", "raw");
         let (_field, _path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-        assert_eq!(regex, "(?i)abc123.*");
+        assert_eq!(regex, "(?i)abc123(?s:.)*");
     }
 
     fn json_field_schema() -> TantivySchema {
