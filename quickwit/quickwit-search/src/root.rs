@@ -1379,8 +1379,8 @@ fn record_request_span(search_request: &SearchRequest) -> tracing::Span {
         targeted_splits_bytes = tracing::field::Empty,
         num_targeted_splits = tracing::field::Empty,
         query_complexity_factor = tracing::field::Empty,
-        download_num_bytes = tracing::field::Empty,
-        download_num_requests = tracing::field::Empty,
+        dl_num_bytes = tracing::field::Empty,
+        dl_num_reqs = tracing::field::Empty,
     );
     if let Some(agg) = search_request.aggregation_request.as_ref() {
         record_all!(span, agg = %agg);

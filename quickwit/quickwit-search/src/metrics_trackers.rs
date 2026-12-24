@@ -185,8 +185,8 @@ where F: Future<Output = crate::Result<SearchResponse>>
         {
             record_all!(
                 this.req_span,
-                download_num_bytes = download_stats.download_num_bytes,
-                download_num_requests = download_stats.download_num_requests,
+                dl_num_bytes = download_stats.download_num_bytes,
+                dl_num_reqs = download_stats.download_num_requests,
             );
         }
         let _guard = this.req_span.enter();
