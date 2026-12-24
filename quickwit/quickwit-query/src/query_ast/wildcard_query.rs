@@ -272,7 +272,10 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "MyString Wh1ch(?s:.)a\\.nOrMal Tokenizer would(?s:.)*cut");
+            assert_eq!(
+                regex,
+                "MyString Wh1ch(?s:.)a\\.nOrMal Tokenizer would(?s:.)*cut"
+            );
             assert!(path.is_none());
         }
 
@@ -291,7 +294,10 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "mystring wh1ch(?s:.)a\\.normal tokenizer would(?s:.)*cut");
+            assert_eq!(
+                regex,
+                "mystring wh1ch(?s:.)a\\.normal tokenizer would(?s:.)*cut"
+            );
             assert!(path.is_none());
         }
     }
@@ -358,7 +364,10 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "MyString Wh1ch(?s:.)a\\.nOrMal Tokenizer would(?s:.)*cut");
+            assert_eq!(
+                regex,
+                "MyString Wh1ch(?s:.)a\\.nOrMal Tokenizer would(?s:.)*cut"
+            );
             assert_eq!(path.unwrap().0, "Inner\u{1}Fie*ld\0s".as_bytes());
         }
 
@@ -377,7 +386,10 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "mystring wh1ch(?s:.)a\\.normal tokenizer would(?s:.)*cut");
+            assert_eq!(
+                regex,
+                "mystring wh1ch(?s:.)a\\.normal tokenizer would(?s:.)*cut"
+            );
             assert_eq!(path.unwrap().0, "Inner\u{1}Fie*ld\0s".as_bytes());
         }
     }
@@ -420,7 +432,10 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "(?i)MyString Wh1ch(?s:.)a\\.nOrMal Tokenizer would(?s:.)*cut");
+            assert_eq!(
+                regex,
+                "(?i)MyString Wh1ch(?s:.)a\\.nOrMal Tokenizer would(?s:.)*cut"
+            );
             assert!(path.is_none());
         }
 
@@ -439,7 +454,10 @@ mod tests {
             let schema = schema_builder.build();
 
             let (_field, path, regex) = query.to_regex(&schema, &tokenizer_manager).unwrap();
-            assert_eq!(regex, "(?i)mystring wh1ch(?s:.)a\\.normal tokenizer would(?s:.)*cut");
+            assert_eq!(
+                regex,
+                "(?i)mystring wh1ch(?s:.)a\\.normal tokenizer would(?s:.)*cut"
+            );
             assert!(path.is_none());
         }
     }
