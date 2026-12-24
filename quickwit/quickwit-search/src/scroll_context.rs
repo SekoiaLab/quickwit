@@ -120,7 +120,7 @@ impl ScrollContext {
         .await?;
         self.cached_partial_hits_start_offset = start_offset;
         self.cached_partial_hits = leaf_search_response.partial_hits;
-        self.splits_by_outcome = leaf_search_response.splits_by_outcome;
+        // `splits_by_outcome` keeps the first page's outcomes: they go with `total_num_hits`.
         Ok(true)
     }
 }
