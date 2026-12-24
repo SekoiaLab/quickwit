@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use prost::Message;
 use quickwit_config::CacheConfig;
 use quickwit_proto::search::{
-    CountHits, LeafSearchResponse, SearchRequest, SplitIdAndFooterOffsets,
+    CountHits, PartialLeafSearchResponse, SearchRequest, SplitIdAndFooterOffsets,
 };
 use quickwit_proto::types::SplitId;
 use quickwit_storage::{MemorySizedCache, OwnedBytes};
@@ -71,18 +71,18 @@ impl LeafSearchCache {
         &self,
         split_info: SplitIdAndFooterOffsets,
         search_request: SearchRequest,
-    ) -> Option<LeafSearchResponse> {
+    ) -> Option<PartialLeafSearchResponse> {
         let key = CacheKey::from_split_meta_and_request(split_info, search_request);
         let encoded_result = self.content.get(&key)?;
         // this should never fail
-        LeafSearchResponse::decode(&*encoded_result).ok()
+        PartialLeafSearchResponse::decode(&*encoded_result).ok()
     }
 
     pub fn put(
         &self,
         split_info: SplitIdAndFooterOffsets,
         search_request: SearchRequest,
-        result: LeafSearchResponse,
+        result: PartialLeafSearchResponse,
     ) {
         let key = CacheKey::from_split_meta_and_request(split_info, search_request);
 
@@ -264,7 +264,7 @@ impl quickwit_query::query_ast::PredicateCache for PredicateCacheImpl {
 mod tests {
     use bytesize::ByteSize;
     use quickwit_proto::search::{
-        CountHits, LeafSearchResponse, PartialHit, ResourceStats, SearchRequest, SortValue,
+        CountHits, PartialHit, PartialLeafSearchResponse, SearchRequest, SortValue,
         SplitIdAndFooterOffsets,
     };
 
@@ -412,11 +412,8 @@ mod tests {
             ..Default::default()
         };
 
-        let result = LeafSearchResponse {
-            failed_splits: Vec::new(),
+        let result = PartialLeafSearchResponse {
             intermediate_aggregation_result: None,
-            num_attempted_splits: 1,
-            num_successful_splits: 1,
             num_hits: 1234,
             partial_hits: vec![PartialHit {
                 doc_id: 1,
@@ -425,8 +422,6 @@ mod tests {
                 sort_value2: None,
                 split_id: "split_1".to_string(),
             }],
-            resource_stats: None,
-            splits_by_outcome: None,
         };
 
         assert!(cache.get(split_1.clone(), query_1.clone()).is_none());
@@ -461,10 +456,8 @@ mod tests {
             user_agent: Some("agent-2".to_string()),
             ..request.clone()
         };
-        let result = LeafSearchResponse {
+        let result = PartialLeafSearchResponse {
             num_hits: 1234,
-            num_attempted_splits: 1,
-            num_successful_splits: 1,
             ..Default::default()
         };
 
@@ -545,11 +538,8 @@ mod tests {
             ..Default::default()
         };
 
-        let result = LeafSearchResponse {
-            failed_splits: Vec::new(),
+        let result = PartialLeafSearchResponse {
             intermediate_aggregation_result: None,
-            num_attempted_splits: 1,
-            num_successful_splits: 1,
             num_hits: 1234,
             partial_hits: vec![PartialHit {
                 doc_id: 1,
@@ -558,8 +548,6 @@ mod tests {
                 sort_value2: None,
                 split_id: "split_1".to_string(),
             }],
-            resource_stats: Some(ResourceStats::default()),
-            splits_by_outcome: None,
         };
 
         // for split_1, 1 and 1bis cover different timestamp ranges

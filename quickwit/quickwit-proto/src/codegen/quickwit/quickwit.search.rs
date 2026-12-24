@@ -504,6 +504,27 @@ pub struct LeafSearchResponse {
     #[prost(message, optional, tag = "9")]
     pub splits_by_outcome: ::core::option::Option<SplitsByOutcome>,
 }
+/// The result of searching one split, or of merging several such results: the hits, their count
+/// and the aggregation, without the bookkeeping of a `LeafSearchResponse` (failed splits, split
+/// counts and stats). Searchers collect and merge results in this type.
+///
+/// Its protobuf encoding is only used by the partial result cache, to store results: it is never
+/// sent over the network.
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PartialLeafSearchResponse {
+    /// Number of documents matched by the query.
+    #[prost(uint64, tag = "1")]
+    pub num_hits: u64,
+    /// The best top-K candidates.
+    #[prost(message, repeated, tag = "2")]
+    pub partial_hits: ::prost::alloc::vec::Vec<PartialHit>,
+    /// postcard serialized intermediate aggregation_result.
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub intermediate_aggregation_result: ::core::option::Option<
+        ::prost::alloc::vec::Vec<u8>,
+    >,
+}
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SnippetRequest {

@@ -535,6 +535,23 @@ message LeafSearchResponse {
   optional SplitsByOutcome splits_by_outcome = 9;
 }
 
+// The result of searching one split, or of merging several such results: the hits, their count
+// and the aggregation, without the bookkeeping of a `LeafSearchResponse` (failed splits, split
+// counts and stats). Searchers collect and merge results in this type.
+//
+// Its protobuf encoding is only used by the partial result cache, to store results: it is never
+// sent over the network.
+message PartialLeafSearchResponse {
+  // Number of documents matched by the query.
+  uint64 num_hits = 1;
+
+  // The best top-K candidates.
+  repeated PartialHit partial_hits = 2;
+
+  // postcard serialized intermediate aggregation_result.
+  optional bytes intermediate_aggregation_result = 3;
+}
+
 message SnippetRequest {
   repeated string snippet_fields = 1;
   string query_ast_resolved = 2;
