@@ -513,12 +513,8 @@ message LeafSearchResponse {
   // The list of splits that failed. LeafSearchResponse can be an aggregation of results, so there may be multiple.
   repeated SplitSearchError failed_splits = 3;
 
-  // Total number of attempt to search into splits.
-  // We do have:
-  // `num_splits_requested == num_successful_splits + num_failed_splits.len()`
-  // But we do not necessarily have:
-  // `num_splits_requested = num_attempted_splits because of retries.`
-  uint64 num_attempted_splits = 4;
+  // Removed `num_attempted_splits`: `splits_by_outcome` counts the splits that returned a result.
+  reserved 4;
 
   // Total number of successful splits searched.
   uint64 num_successful_splits = 7;

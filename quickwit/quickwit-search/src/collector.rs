@@ -1304,7 +1304,6 @@ fn merge_partial_responses(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LeafSearchStats {
     pub failed_splits: Vec<SplitSearchError>,
-    pub num_attempted_splits: u64,
     pub num_successful_splits: u64,
     pub resource_stats: Option<ResourceStats>,
     pub splits_by_outcome: Option<SplitsByOutcome>,
@@ -1313,7 +1312,6 @@ pub(crate) struct LeafSearchStats {
 impl LeafSearchStats {
     pub(crate) fn merge(&mut self, other: LeafSearchStats) {
         self.failed_splits.extend(other.failed_splits);
-        self.num_attempted_splits += other.num_attempted_splits;
         self.num_successful_splits += other.num_successful_splits;
         merge_resource_stats(&other.resource_stats, &mut self.resource_stats);
         merge_splits_by_outcome(other.splits_by_outcome, &mut self.splits_by_outcome);
@@ -1330,7 +1328,6 @@ pub(crate) fn assemble_leaf_response(
         partial_hits: result.partial_hits,
         intermediate_aggregation_result: result.intermediate_aggregation_result,
         failed_splits: stats.failed_splits,
-        num_attempted_splits: stats.num_attempted_splits,
         num_successful_splits: stats.num_successful_splits,
         resource_stats: stats.resource_stats,
         splits_by_outcome: stats.splits_by_outcome,
@@ -1347,7 +1344,6 @@ pub(crate) fn split_leaf_response(
         partial_hits,
         intermediate_aggregation_result,
         failed_splits,
-        num_attempted_splits,
         num_successful_splits,
         resource_stats,
         splits_by_outcome,
@@ -1359,7 +1355,6 @@ pub(crate) fn split_leaf_response(
     };
     let stats = LeafSearchStats {
         failed_splits,
-        num_attempted_splits,
         num_successful_splits,
         resource_stats,
         splits_by_outcome,
@@ -2581,7 +2576,6 @@ mod tests {
                 num_hits: 1234,
                 partial_hits: vec![partial_hit("1", 123, 1234)],
                 failed_splits: Vec::new(),
-                num_attempted_splits: 3,
                 num_successful_splits: 3,
                 intermediate_aggregation_result: None,
                 resource_stats: Some(ResourceStats {
@@ -2602,7 +2596,6 @@ mod tests {
                     split_id: "3".to_string(),
                     retryable_error: true,
                 }],
-                num_attempted_splits: 2,
                 num_successful_splits: 1,
                 intermediate_aggregation_result: None,
                 resource_stats: Some(ResourceStats {
@@ -2627,7 +2620,6 @@ mod tests {
                     split_id: "3".to_string(),
                     retryable_error: true,
                 }],
-                num_attempted_splits: 5,
                 num_successful_splits: 4,
                 intermediate_aggregation_result: None,
                 resource_stats: Some(ResourceStats {

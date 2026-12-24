@@ -137,7 +137,6 @@ mod tests {
             num_hits: 0,
             partial_hits: Vec::new(),
             failed_splits: Vec::new(),
-            num_attempted_splits: 1,
             ..Default::default()
         });
         assert!(retry_policy.retry_request(request, &response_res).is_none())
@@ -160,7 +159,6 @@ mod tests {
             num_hits: 0,
             partial_hits: Vec::new(),
             failed_splits: vec![split_error],
-            num_attempted_splits: 1,
             ..Default::default()
         });
         let retry_request = retry_policy.retry_request(request, &response_res).unwrap();

@@ -483,13 +483,6 @@ pub struct LeafSearchResponse {
     /// The list of splits that failed. LeafSearchResponse can be an aggregation of results, so there may be multiple.
     #[prost(message, repeated, tag = "3")]
     pub failed_splits: ::prost::alloc::vec::Vec<SplitSearchError>,
-    /// Total number of attempt to search into splits.
-    /// We do have:
-    /// `num_splits_requested == num_successful_splits + num_failed_splits.len()`
-    /// But we do not necessarily have:
-    /// `num_splits_requested = num_attempted_splits because of retries.`
-    #[prost(uint64, tag = "4")]
-    pub num_attempted_splits: u64,
     /// Total number of successful splits searched.
     #[prost(uint64, tag = "7")]
     pub num_successful_splits: u64,

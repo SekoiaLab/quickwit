@@ -1728,10 +1728,9 @@ impl SplitResults {
                 result,
                 resource_stats,
             })) => {
-                // The split was searched even if its result cannot be merged: it counts as
-                // attempted, with what it cost. A split answered by the partial result cache or by
-                // its metadata has no resource stats: it cost nothing.
-                self.stats.num_attempted_splits += 1;
+                // What the split cost counts even if its result cannot be merged. A split answered
+                // by the partial result cache or by its metadata has no resource stats: it cost
+                // nothing.
                 merge_resource_stats(&resource_stats, &mut self.stats.resource_stats);
                 match self.collector.add_result(result) {
                     Ok(()) => self.stats.num_successful_splits += 1,
@@ -1885,7 +1884,6 @@ mod tests {
 
         let leaf_response =
             assemble_leaf_response(PartialLeafSearchResponse::default(), split_results.stats);
-        assert_eq!(leaf_response.num_attempted_splits, 3);
         assert_eq!(leaf_response.num_successful_splits, 2);
         let failed_split_ids: Vec<&str> = leaf_response
             .failed_splits

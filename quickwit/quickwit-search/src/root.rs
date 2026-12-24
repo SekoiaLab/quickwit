@@ -783,7 +783,6 @@ pub fn get_count_from_metadata(split_metadatas: &[SplitMetadata]) -> Vec<LeafSea
                 .saturating_sub(metadata.soft_deleted_doc_ids.len() as u64),
             partial_hits: Vec::new(),
             failed_splits: Vec::new(),
-            num_attempted_splits: 1,
             num_successful_splits: 1,
             intermediate_aggregation_result: None,
             resource_stats: None,
@@ -886,7 +885,6 @@ pub(crate) async fn search_partial_hits_phase(
     debug!(
         num_hits = leaf_search_response.num_hits,
         failed_splits = ?leaf_search_response.failed_splits,
-        num_attempted_splits = leaf_search_response.num_attempted_splits,
         has_intermediate_aggregation_result = leaf_search_response.intermediate_aggregation_result.is_some(),
         "Merged leaf search response."
     );
@@ -2934,7 +2932,6 @@ mod tests {
                         mock_partial_hit("split1", 1, 3),
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -2956,7 +2953,6 @@ mod tests {
                         mock_partial_hit("split2", 1, 3),
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -3028,7 +3024,6 @@ mod tests {
                         mock_partial_hit("split1", 1, 3),
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -3100,7 +3095,6 @@ mod tests {
                         mock_partial_hit("split1", 1, 3),
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -3119,7 +3113,6 @@ mod tests {
                     num_hits: 1,
                     partial_hits: vec![mock_partial_hit("split2", 2, 2)],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -3197,7 +3190,6 @@ mod tests {
                             split_id: "split2".to_string(),
                             retryable_error: true,
                         }],
-                        num_attempted_splits: 2,
                         ..Default::default()
                     })
                 } else {
@@ -3205,7 +3197,6 @@ mod tests {
                         num_hits: 1,
                         partial_hits: vec![mock_partial_hit("split2", 2, 2)],
                         failed_splits: Vec::new(),
-                        num_attempted_splits: 1,
                         ..Default::default()
                     })
                 }
@@ -3294,7 +3285,6 @@ mod tests {
                         },
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -3335,7 +3325,6 @@ mod tests {
                         },
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -3476,7 +3465,6 @@ mod tests {
                         },
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -3517,7 +3505,6 @@ mod tests {
                         },
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -3633,7 +3620,6 @@ mod tests {
                         mock_partial_hit("split1", 1, 3),
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -3746,7 +3732,6 @@ mod tests {
                                 mock_partial_hit("split1", 1, 3),
                             ],
                             failed_splits: Vec::new(),
-                            num_attempted_splits: 1,
                             ..Default::default()
                         })
                     } else if split_ids == ["split2"] {
@@ -3755,7 +3740,6 @@ mod tests {
                             num_hits: 1,
                             partial_hits: vec![mock_partial_hit("split2", 2, 2)],
                             failed_splits: Vec::new(),
-                            num_attempted_splits: 1,
                             ..Default::default()
                         })
                     } else {
@@ -3785,7 +3769,6 @@ mod tests {
                             split_id: "split2".to_string(),
                             retryable_error: true,
                         }],
-                        num_attempted_splits: 1,
                         ..Default::default()
                     })
                 },
@@ -3865,7 +3848,6 @@ mod tests {
                         split_id: "split2".to_string(),
                         retryable_error: true,
                     }],
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             });
@@ -3883,7 +3865,6 @@ mod tests {
                         mock_partial_hit("split1", 1, 3),
                     ],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             });
@@ -3906,7 +3887,6 @@ mod tests {
                     num_hits: 1,
                     partial_hits: vec![mock_partial_hit("split2", 2, 2)],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             });
@@ -3926,7 +3906,6 @@ mod tests {
                         split_id: "split1".to_string(),
                         retryable_error: true,
                     }],
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             });
@@ -4000,7 +3979,6 @@ mod tests {
                             split_id: "split1".to_string(),
                             retryable_error: true,
                         }],
-                        num_attempted_splits: 1,
                         ..Default::default()
                     })
                 } else {
@@ -4008,7 +3986,6 @@ mod tests {
                         num_hits: 1,
                         partial_hits: vec![mock_partial_hit("split1", 2, 2)],
                         failed_splits: Vec::new(),
-                        num_attempted_splits: 1,
                         ..Default::default()
                     })
                 }
@@ -4078,7 +4055,6 @@ mod tests {
                         split_id: "split1".to_string(),
                         retryable_error: true,
                     }],
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -4141,7 +4117,6 @@ mod tests {
                     num_hits: 1,
                     partial_hits: vec![mock_partial_hit("split1", 2, 2)],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -4165,7 +4140,6 @@ mod tests {
                         split_id: "split1".to_string(),
                         retryable_error: true,
                     }],
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -4233,7 +4207,6 @@ mod tests {
                     num_hits: 1,
                     partial_hits: vec![mock_partial_hit("split1", 2, 2)],
                     failed_splits: Vec::new(),
-                    num_attempted_splits: 1,
                     ..Default::default()
                 })
             },
@@ -4992,7 +4965,6 @@ mod tests {
             partial_hits: doc_ids
                 .map(|doc_id| mock_partial_hit_opt_sort_value(split_id, None, doc_id as u32))
                 .collect(),
-            num_attempted_splits: 1,
             ..Default::default()
         }
     }
@@ -5617,17 +5589,11 @@ mod tests {
                         .map(|split_offset| mock_partial_hit(&split_offset.split_id, 3, 1))
                         .collect_vec();
                     partial_hits.extend_from_slice(&partial_hits2);
-                    let num_attempted_splits: u64 = leaf_search_req
-                        .leaf_requests
-                        .iter()
-                        .map(|leaf_req| leaf_req.split_offsets.len() as u64)
-                        .sum::<u64>();
                     Ok(quickwit_proto::search::LeafSearchResponse {
                         num_hits: leaf_search_req.leaf_requests[0].split_offsets.len() as u64
                             + leaf_search_req.leaf_requests[1].split_offsets.len() as u64,
                         partial_hits,
                         failed_splits: Vec::new(),
-                        num_attempted_splits,
                         ..Default::default()
                     })
                 },
@@ -5728,7 +5694,6 @@ mod tests {
                                 retryable_error: true,
                             }
                         }],
-                        num_attempted_splits: 3,
                         ..Default::default()
                     })
                 },
@@ -5754,7 +5719,6 @@ mod tests {
                                 retryable_error: true,
                             }
                         }],
-                        num_attempted_splits: 1,
                         ..Default::default()
                     })
                 },
