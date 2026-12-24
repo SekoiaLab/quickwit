@@ -1366,7 +1366,7 @@ async fn plan_splits_for_root_search(
     ))
 }
 
-fn record_request_span(search_request: &SearchRequest) -> tracing::Span {
+pub(crate) fn record_request_span(search_request: &SearchRequest) -> tracing::Span {
     let span = info_span!(
         "request",
         indexes = ?PrettySample::new(&search_request.index_id_patterns, 5),
@@ -1381,6 +1381,9 @@ fn record_request_span(search_request: &SearchRequest) -> tracing::Span {
         query_complexity_factor = tracing::field::Empty,
         dl_num_bytes = tracing::field::Empty,
         dl_num_reqs = tracing::field::Empty,
+        // Only set for scroll pages after the first. Keep it last: log queries match the fields
+        // above in this order.
+        scroll_start_offset = tracing::field::Empty,
     );
     if let Some(agg) = search_request.aggregation_request.as_ref() {
         record_all!(span, agg = %agg);

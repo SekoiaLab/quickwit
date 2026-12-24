@@ -34,6 +34,7 @@ use quickwit_storage::{
     StorageResolver, TieredSizedCache,
 };
 use tantivy::aggregation::AggregationLimitsGuard;
+use tracing::record_all;
 
 use crate::leaf::multi_index_leaf_search;
 use crate::leaf_cache::{LeafSearchCache, PredicateCacheImpl};
@@ -41,8 +42,8 @@ use crate::list_fields::{leaf_list_fields, root_list_fields};
 use crate::list_fields_cache::ListFieldsCache;
 use crate::list_terms::{leaf_list_terms, root_list_terms};
 use crate::metrics::SEARCH_METRICS;
-use crate::metrics_trackers::LeafSearchMetricsFuture;
-use crate::root::fetch_docs_phase;
+use crate::metrics_trackers::{LeafSearchMetricsFuture, RootSearchMetricsFuture};
+use crate::root::{fetch_docs_phase, record_request_span};
 use crate::scroll_context::{MiniKV, ScrollContext, ScrollKeyAndStartOffset};
 use crate::search_permit_provider::SearchPermitProvider;
 use crate::{
@@ -368,65 +369,107 @@ pub(crate) async fn scroll(
         .map_err(|_| SearchError::Internal("corrupted Scroll context".to_string()))?;
 
     let end_doc: u64 = start_doc + scroll_context.max_hits_per_page;
+    let mut partial_hits = scroll_context
+        .get_cached_partial_hits(start_doc..end_doc)
+        .to_vec();
+    // When the hits cached by the previous pages run out, the page searches the splits again for
+    // the next batch of hits.
+    let loads_batch = (partial_hits.len() as u64) < current_scroll.max_hits_per_page as u64;
 
-    let mut partial_hits = Vec::new();
-    let mut scroll_context_modified = false;
-
-    let cached_results = scroll_context.get_cached_partial_hits(start_doc..end_doc);
-    partial_hits.extend_from_slice(cached_results);
-    if (partial_hits.len() as u64) < current_scroll.max_hits_per_page as u64 {
-        let search_after = partial_hits
-            .last()
-            .cloned()
-            .unwrap_or_else(|| current_scroll.search_after.clone());
-        let cursor = start_doc + partial_hits.len() as u64;
-        scroll_context
-            .load_batch_starting_at(cursor, search_after, cluster_client, searcher_context)
-            .await?;
-        partial_hits.extend_from_slice(scroll_context.get_cached_partial_hits(cursor..end_doc));
-        scroll_context_modified = true;
-    }
-
-    // Fetch the actual documents.
-    // Scroll pages are not logged like root searches, so their reads are not reported.
-    let (hits, _fetch_docs_download_stats): (Vec<Hit>, _) = fetch_docs_phase(
-        &scroll_context.indexes_metas_for_leaf_search,
-        &partial_hits[..],
-        &scroll_context.split_metadatas[..],
-        &scroll_context.search_request,
-        cluster_client,
-    )
-    .await?;
-
-    let next_scroll_id = current_scroll.next_page(
-        hits.len() as u64,
-        partial_hits.last().cloned().unwrap_or_default(),
+    // The page is logged and counted like a root search. A page served from the cached hits
+    // targets no split.
+    let (num_targeted_splits, targeted_splits_bytes) = if loads_batch {
+        let targeted_splits_bytes: u64 = scroll_context
+            .split_metadatas
+            .iter()
+            .map(|split| split.footer_offsets.end)
+            .sum();
+        (scroll_context.split_metadatas.len(), targeted_splits_bytes)
+    } else {
+        (0, 0)
+    };
+    let req_span = record_request_span(&scroll_context.search_request);
+    record_all!(
+        req_span,
+        targeted_splits_bytes,
+        num_targeted_splits,
+        scroll_start_offset = start_doc,
     );
+    let user_agent = scroll_context
+        .search_request
+        .user_agent
+        .clone()
+        .unwrap_or_default();
 
-    if let Some(scroll_ttl_secs) = scroll_request.scroll_ttl_secs
-        && scroll_context_modified
-    {
-        scroll_context.clear_cache_if_unneeded();
-        let payload = scroll_context.serialize();
-        let scroll_ttl = Duration::from_secs(scroll_ttl_secs as u64);
-        cluster_client
-            .put_kv(&scroll_key, &payload, scroll_ttl)
-            .await;
+    let scroll_page = async move {
+        let mut download_stats = None;
+        if loads_batch {
+            let search_after = partial_hits
+                .last()
+                .cloned()
+                .unwrap_or_else(|| current_scroll.search_after.clone());
+            let cursor = start_doc + partial_hits.len() as u64;
+            download_stats = scroll_context
+                .load_batch_starting_at(cursor, search_after, cluster_client, searcher_context)
+                .await?;
+            partial_hits.extend_from_slice(scroll_context.get_cached_partial_hits(cursor..end_doc));
+        }
+
+        // Fetch the actual documents.
+        let (hits, fetch_docs_download_stats): (Vec<Hit>, _) = fetch_docs_phase(
+            &scroll_context.indexes_metas_for_leaf_search,
+            &partial_hits[..],
+            &scroll_context.split_metadatas[..],
+            &scroll_context.search_request,
+            cluster_client,
+        )
+        .await?;
+
+        let next_scroll_id = current_scroll.next_page(
+            hits.len() as u64,
+            partial_hits.last().cloned().unwrap_or_default(),
+        );
+
+        if let Some(scroll_ttl_secs) = scroll_request.scroll_ttl_secs
+            && loads_batch
+        {
+            scroll_context.clear_cache_if_unneeded();
+            let payload = scroll_context.serialize();
+            let scroll_ttl = Duration::from_secs(scroll_ttl_secs as u64);
+            cluster_client
+                .put_kv(&scroll_key, &payload, scroll_ttl)
+                .await;
+        }
+
+        // No stats means the page read nothing, e.g. when it had no hits to fetch.
+        let storage_download_stats =
+            crate::merge_storage_download_stats_it([download_stats, fetch_docs_download_stats])
+                .unwrap_or_default();
+        Ok(SearchResponse {
+            hits,
+            num_hits: scroll_context.total_num_hits,
+            elapsed_time_micros: 0,
+            scroll_id: Some(next_scroll_id.to_string()),
+            aggregation_postcard: None,
+            failed_splits: scroll_context.failed_splits,
+            num_successful_splits: scroll_context.num_successful_splits,
+            splits_by_outcome: scroll_context.splits_by_outcome,
+            storage_download_stats: Some(storage_download_stats),
+        })
+    };
+    let mut scroll_response_result = RootSearchMetricsFuture {
+        start,
+        user_agent,
+        tracked: scroll_page,
+        status: None,
+        num_targeted_splits,
+        req_span,
     }
-
-    Ok(SearchResponse {
-        hits,
-        num_hits: scroll_context.total_num_hits,
-        elapsed_time_micros: start.elapsed().as_micros() as u64,
-        scroll_id: Some(next_scroll_id.to_string()),
-        aggregation_postcard: None,
-        failed_splits: scroll_context.failed_splits,
-        num_successful_splits: scroll_context.num_successful_splits,
-        splits_by_outcome: scroll_context.splits_by_outcome,
-        // Not reported: a page reads for its fetch docs, and for a new batch of hits when the
-        // cached ones run out, but scroll pages are not logged like root searches.
-        storage_download_stats: None,
-    })
+    .await;
+    if let Ok(scroll_response) = &mut scroll_response_result {
+        scroll_response.elapsed_time_micros = start.elapsed().as_micros() as u64;
+    }
+    scroll_response_result
 }
 /// [`SearcherContext`] provides a common set of variables
 /// shared by a searcher instance (which instantiates a

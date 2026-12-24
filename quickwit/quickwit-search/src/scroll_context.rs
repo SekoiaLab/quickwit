@@ -27,6 +27,7 @@ use quickwit_common::shared_consts::SCROLL_BATCH_LEN;
 use quickwit_metastore::SplitMetadata;
 use quickwit_proto::search::{
     LeafSearchResponse, PartialHit, SearchRequest, SplitSearchError, SplitsByOutcome,
+    StorageDownloadStats,
 };
 use quickwit_proto::types::IndexUid;
 use serde::{Deserialize, Serialize};
@@ -102,13 +103,15 @@ impl ScrollContext {
 
     /// Loads in the `ScrollContext` cache all the
     /// hits in range [start_offset..start_offset + SCROLL_BATCH_LEN).
+    ///
+    /// Returns the object storage reads of the leaf searches.
     pub async fn load_batch_starting_at(
         &mut self,
         start_offset: u64,
         previous_last_hit: PartialHit,
         cluster_client: &ClusterClient,
         searcher_context: &SearcherContext,
-    ) -> crate::Result<bool> {
+    ) -> crate::Result<Option<StorageDownloadStats>> {
         self.search_request.search_after = Some(previous_last_hit);
         let leaf_search_response: LeafSearchResponse = crate::root::search_partial_hits_phase(
             searcher_context,
@@ -121,7 +124,7 @@ impl ScrollContext {
         self.cached_partial_hits_start_offset = start_offset;
         self.cached_partial_hits = leaf_search_response.partial_hits;
         self.splits_by_outcome = leaf_search_response.splits_by_outcome;
-        Ok(true)
+        Ok(leaf_search_response.storage_download_stats)
     }
 }
 
