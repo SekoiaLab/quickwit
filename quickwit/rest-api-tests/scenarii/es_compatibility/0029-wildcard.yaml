@@ -49,16 +49,6 @@ expected:
     total:
       value: 0
 ---
-# Ingest a value with newlines
-method: POST
-endpoint: _bulk
-params:
-  refresh: "true"
-headers: {"Content-Type": "application/json"}
-ndjson:
-  - {"index":{"_index":"simple_es_compat"}}
-  - {"keyword_text": "first line\n\t{needle}\nlast line"}
----
 # `*` matches newlines
 endpoint: "simple_es_compat/_search"
 json:
@@ -66,6 +56,19 @@ json:
     wildcard:
       keyword_text:
         value: "*needle*"
+expected:
+  hits:
+    total:
+      value: 1
+---
+# `*` matches newlines in a case insensitive query
+endpoint: "simple_es_compat/_search"
+json:
+  query:
+    wildcard:
+      keyword_text:
+        value: "*NEEDLE*"
+        case_insensitive: true
 expected:
   hits:
     total:

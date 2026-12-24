@@ -137,3 +137,4 @@ params:
 ndjson:
   - {"keyword_text": "red", "float_field": 1.1}
   - {"keyword_text": "gold$", "float_field": 2.2}
+  - {"keyword_text": "first line\n\t{needle}\nlast line"}
