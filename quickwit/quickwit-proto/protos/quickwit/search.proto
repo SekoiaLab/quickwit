@@ -513,12 +513,8 @@ message LeafSearchResponse {
   // The list of splits that failed. LeafSearchResponse can be an aggregation of results, so there may be multiple.
   repeated SplitSearchError failed_splits = 3;
 
-  // Total number of attempt to search into splits.
-  // We do have:
-  // `num_splits_requested == num_successful_splits + num_failed_splits.len()`
-  // But we do not necessarily have:
-  // `num_splits_requested = num_attempted_splits because of retries.`
-  uint64 num_attempted_splits = 4;
+  // Removed `num_attempted_splits`: `splits_by_outcome` counts the splits that returned a result.
+  reserved 4;
 
   // Total number of successful splits searched.
   uint64 num_successful_splits = 7;
@@ -533,6 +529,23 @@ message LeafSearchResponse {
 
   // Split outcome counters for all splits targeted by this leaf request.
   optional SplitsByOutcome splits_by_outcome = 9;
+}
+
+// The result of searching one split, or of merging several such results: the hits, their count
+// and the aggregation, without the bookkeeping of a `LeafSearchResponse` (failed splits, split
+// counts and stats). Searchers collect and merge results in this type.
+//
+// Its protobuf encoding is only used by the partial result cache, to store results: it is never
+// sent over the network.
+message PartialLeafSearchResponse {
+  // Number of documents matched by the query.
+  uint64 num_hits = 1;
+
+  // The best top-K candidates.
+  repeated PartialHit partial_hits = 2;
+
+  // postcard serialized intermediate aggregation_result.
+  optional bytes intermediate_aggregation_result = 3;
 }
 
 message SnippetRequest {

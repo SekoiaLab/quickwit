@@ -29,8 +29,8 @@ use quickwit_common::thread_pool::with_priority::Priority;
 use quickwit_directories::{CachingDirectory, HotDirectory, StorageDirectory};
 use quickwit_doc_mapper::{Automaton, DocMapper, FastFieldWarmupInfo, TermRange, WarmupInfo};
 use quickwit_proto::search::{
-    CountHits, LeafSearchRequest, LeafSearchResponse, PartialHit, ResourceStats, SearchRequest,
-    SortOrder, SortValue, SplitIdAndFooterOffsets, SplitSearchError,
+    CountHits, LeafSearchRequest, LeafSearchResponse, PartialHit, PartialLeafSearchResponse,
+    ResourceStats, SearchRequest, SortOrder, SortValue, SplitIdAndFooterOffsets, SplitSearchError,
 };
 use quickwit_query::JsonPath;
 use quickwit_query::query_ast::{
@@ -54,7 +54,10 @@ use tokio::task::{JoinError, JoinSet};
 use tracing::*;
 use ulid::Ulid;
 
-use crate::collector::{IncrementalCollector, make_collector_for_split, make_merge_collector};
+use crate::collector::{
+    IncrementalCollector, LeafSearchStats, assemble_leaf_response, make_collector_for_split,
+    make_merge_collector, split_leaf_response,
+};
 use crate::cost::compute_split_query_cost;
 use crate::metrics::SplitSearchOutcomeCounters;
 use crate::root::is_metadata_count_request_with_ast;
@@ -63,7 +66,7 @@ use crate::search_permit_provider::{
 };
 use crate::service::{SearcherContext, deserialize_doc_mapper};
 use crate::soft_delete_query::SoftDeleteQuery;
-use crate::{QuickwitAggregations, SearchError};
+use crate::{QuickwitAggregations, SearchError, merge_resource_stats};
 
 async fn get_split_footer_from_cache_or_fetch(
     index_storage: Arc<dyn Storage>,
@@ -499,17 +502,19 @@ async fn warm_up_fieldnorms(searcher: &Searcher, requires_scoring: bool) -> anyh
     Ok(())
 }
 
-fn get_leaf_resp_from_count(count: u64) -> LeafSearchResponse {
-    LeafSearchResponse {
+fn get_leaf_resp_from_count(count: u64) -> PartialLeafSearchResponse {
+    PartialLeafSearchResponse {
         num_hits: count,
         partial_hits: Vec::new(),
-        failed_splits: Vec::new(),
-        num_attempted_splits: 1,
-        num_successful_splits: 1,
         intermediate_aggregation_result: None,
-        resource_stats: None,
-        splits_by_outcome: None,
     }
+}
+
+/// The result of a split search, and what the search cost.
+struct SplitSearchOutput {
+    result: PartialLeafSearchResponse,
+    /// None when the split was answered by the partial result cache or by its metadata.
+    resource_stats: Option<ResourceStats>,
 }
 
 /// Compute the size of the index, store excluded.
@@ -524,6 +529,8 @@ fn compute_index_size(hot_directory: &HotDirectory) -> ByteSize {
 }
 
 /// Apply a leaf search on a single split.
+///
+/// None if the split was pruned during processing.
 #[allow(clippy::too_many_arguments)]
 async fn leaf_search_single_split(
     mut search_request: SearchRequest,
@@ -532,7 +539,7 @@ async fn leaf_search_single_split(
     split: SplitIdAndFooterOffsets,
     aggregations_limits: AggregationLimitsGuard,
     search_permit: &mut SearchPermit,
-) -> crate::Result<Option<LeafSearchResponse>> {
+) -> crate::Result<Option<SplitSearchOutput>> {
     let mut leaf_search_state_guard =
         SplitSearchStateGuard::new(ctx.split_outcome_counters.clone());
     rewrite_request(
@@ -552,7 +559,10 @@ async fn leaf_search_single_split(
         let effective_num_docs = split
             .num_docs
             .saturating_sub(split.soft_deleted_doc_ids.len() as u64);
-        return Ok(Some(get_leaf_resp_from_count(effective_num_docs)));
+        return Ok(Some(SplitSearchOutput {
+            result: get_leaf_resp_from_count(effective_num_docs),
+            resource_stats: None,
+        }));
     }
 
     // Queries answerable from split metadata alone are handled above, before touching the
@@ -563,7 +573,10 @@ async fn leaf_search_single_split(
         .get(split.clone(), search_request.clone())
     {
         leaf_search_state_guard.set_state(SplitSearchState::CacheHit);
-        return Ok(Some(cached_answer));
+        return Ok(Some(SplitSearchOutput {
+            result: cached_answer,
+            resource_stats: None,
+        }));
     }
 
     let split_id = split.split_id.to_string();
@@ -678,7 +691,7 @@ async fn leaf_search_single_split(
             return Ok(None);
         };
         collector.update_search_param(&simplified_search_request);
-        let mut leaf_search_response: LeafSearchResponse =
+        let result: PartialLeafSearchResponse =
             if is_metadata_count_request_with_ast(&query_ast, &simplified_search_request) {
                 let num_docs = searcher
                     .num_docs()
@@ -690,35 +703,36 @@ async fn leaf_search_single_split(
             } else {
                 searcher.search(&query, &collector)?
             };
-        leaf_search_response.resource_stats = Some(ResourceStats {
+        let resource_stats = ResourceStats {
             cpu_microsecs: cpu_start.elapsed().as_micros() as u64,
             short_lived_cache_num_bytes: warmup_size.as_u64(),
             split_num_docs,
             warmup_microsecs: warmup_duration.as_micros() as u64,
             cpu_thread_pool_wait_microsecs: cpu_thread_pool_wait_microsecs.as_micros() as u64,
-        });
-        // splits by outcome are estimated at the (doc mapping) leaf
-        // response level to account for all early returns, so it is
-        // left None here
+        };
         leaf_search_state_guard.set_state(SplitSearchState::Processed);
-        Result::<_, TantivyError>::Ok(Some((simplified_search_request, leaf_search_response)))
+        Result::<_, TantivyError>::Ok(Some((simplified_search_request, result, resource_stats)))
     };
-    let search_request_and_result: Option<(SearchRequest, LeafSearchResponse)> =
-        crate::search_thread_pool()
-            .run_cpu_intensive_with_priority(cpu_priority, cpu_task, "split_search")
-            .await
-            .map_err(|_| {
-                crate::SearchError::Internal(format!("leaf search panicked. split={split_id}"))
-            })??;
+    let search_request_and_result: Option<(
+        SearchRequest,
+        PartialLeafSearchResponse,
+        ResourceStats,
+    )> = crate::search_thread_pool()
+        .run_cpu_intensive_with_priority(cpu_priority, cpu_task, "split_search")
+        .await
+        .map_err(|_| {
+            crate::SearchError::Internal(format!("leaf search panicked. split={split_id}"))
+        })??;
 
     // Let's cache this result in the partial result cache.
-    if let Some((leaf_search_req, leaf_search_resp)) = search_request_and_result {
-        ctx.searcher_context.leaf_search_cache.put(
-            split,
-            leaf_search_req,
-            leaf_search_resp.clone(),
-        );
-        Ok(Some(leaf_search_resp))
+    if let Some((leaf_search_req, result, resource_stats)) = search_request_and_result {
+        ctx.searcher_context
+            .leaf_search_cache
+            .put(split, leaf_search_req, result.clone());
+        Ok(Some(SplitSearchOutput {
+            result,
+            resource_stats: Some(resource_stats),
+        }))
     } else {
         Ok(None)
     }
@@ -1408,20 +1422,23 @@ pub async fn multi_index_leaf_search(
 
     let merge_collector = make_merge_collector(&search_request, aggregation_limits)?;
     let mut incremental_merge_collector = IncrementalCollector::new(merge_collector);
-    while let Some(result) = join_set.join_next().await {
-        incremental_merge_collector.add_result(result??)?;
+    let mut stats = LeafSearchStats::default();
+    while let Some(index_response) = join_set.join_next().await {
+        let (index_result, index_stats) = split_leaf_response(index_response??);
+        incremental_merge_collector.add_result(index_result)?;
+        stats.merge(index_stats);
     }
 
-    finalize_incremental_merge(incremental_merge_collector)
+    let result = finalize_incremental_merge(incremental_merge_collector)
         .instrument(info_span!("incremental_merge_finalize"))
         .await
-        .context("failed to merge split search responses")?
-        .map_err(Into::into)
+        .context("failed to merge split search responses")??;
+    Ok(assemble_leaf_response(result, stats))
 }
 
 async fn finalize_incremental_merge(
     incremental_merge_collector: IncrementalCollector,
-) -> Result<tantivy::Result<LeafSearchResponse>, Panicked> {
+) -> Result<tantivy::Result<PartialLeafSearchResponse>, Panicked> {
     if incremental_merge_collector.is_finalize_cpu_intensive() {
         crate::search_thread_pool()
             .run_cpu_intensive_with_priority(
@@ -1521,8 +1538,10 @@ pub async fn single_doc_mapping_leaf_search(
     let split_filter = Arc::new(RwLock::new(split_filter));
 
     let merge_collector = make_merge_collector(&request, aggregations_limits.clone())?;
-    let incremental_merge_collector = IncrementalCollector::new(merge_collector);
-    let incremental_merge_collector = Arc::new(Mutex::new(incremental_merge_collector));
+    let split_results = Arc::new(Mutex::new(SplitResults {
+        collector: IncrementalCollector::new(merge_collector),
+        stats: LeafSearchStats::default(),
+    }));
 
     // We acquire all of the leaf search permits to make sure our single split search tasks
     // do no interleave with other leaf search requests.
@@ -1545,7 +1564,7 @@ pub async fn single_doc_mapping_leaf_search(
     let leaf_search_context = Arc::new(LeafSearchContext {
         searcher_context: searcher_context.clone(),
         split_outcome_counters: Arc::new(SplitSearchOutcomeCounters::new_unregistered()),
-        incremental_merge_collector: incremental_merge_collector.clone(),
+        split_results: split_results.clone(),
         doc_mapper: doc_mapper.clone(),
         split_filter: split_filter.clone(),
     });
@@ -1607,32 +1626,32 @@ pub async fn single_doc_mapping_leaf_search(
     }
 
     // we can't use unwrap_or_clone because mutexes aren't Clone
-    let mut incremental_merge_collector = match Arc::try_unwrap(incremental_merge_collector) {
-        Ok(filter_merger) => filter_merger.into_inner().unwrap(),
-        Err(filter_merger) => filter_merger.lock().unwrap().clone(),
+    let SplitResults {
+        collector,
+        mut stats,
+    } = match Arc::try_unwrap(split_results) {
+        Ok(split_results) => split_results.into_inner().unwrap(),
+        Err(split_results) => split_results.lock().unwrap().clone(),
     };
 
     for (split_id, split_search_join_error) in split_search_join_errors {
-        incremental_merge_collector.add_failed_split(SplitSearchError {
+        stats.failed_splits.push(SplitSearchError {
             split_id,
             error: SearchError::from(split_search_join_error).to_string(),
             retryable_error: true,
         });
     }
 
-    let leaf_search_response_reresult: Result<Result<LeafSearchResponse, _>, _> =
-        finalize_incremental_merge(incremental_merge_collector)
-            .instrument(info_span!("incremental_merge_intermediate"))
-            .await
-            .context("failed to merge split search responses");
-
-    let mut leaf_response = leaf_search_response_reresult??;
-    leaf_response.splits_by_outcome = Some(
+    let result = finalize_incremental_merge(collector)
+        .instrument(info_span!("incremental_merge_intermediate"))
+        .await
+        .context("failed to merge split search responses")??;
+    stats.splits_by_outcome = Some(
         leaf_search_context
             .split_outcome_counters
             .split_by_outcome(),
     );
-    Ok(leaf_response)
+    Ok(assemble_leaf_response(result, stats))
 }
 
 #[derive(Copy, Clone)]
@@ -1690,10 +1709,52 @@ impl SplitSearchStateGuard {
     }
 }
 
+/// The results of the split searches of a doc mapping, merged as they complete, and their stats.
+#[derive(Clone)]
+struct SplitResults {
+    collector: IncrementalCollector,
+    stats: LeafSearchStats,
+}
+
+impl SplitResults {
+    /// Adds the outcome of the search of a split. `Ok(None)` is a split pruned after warmup.
+    fn add_split_search(
+        &mut self,
+        split_id: &str,
+        split_search_res: crate::Result<Option<SplitSearchOutput>>,
+    ) {
+        match split_search_res {
+            Ok(Some(SplitSearchOutput {
+                result,
+                resource_stats,
+            })) => {
+                // What the split cost counts even if its result cannot be merged. A split answered
+                // by the partial result cache or by its metadata has no resource stats: it cost
+                // nothing.
+                merge_resource_stats(&resource_stats, &mut self.stats.resource_stats);
+                match self.collector.add_result(result) {
+                    Ok(()) => self.stats.num_successful_splits += 1,
+                    Err(err) => self.stats.failed_splits.push(SplitSearchError {
+                        split_id: split_id.to_string(),
+                        error: format!("Error parsing aggregation result: {err}"),
+                        retryable_error: true,
+                    }),
+                }
+            }
+            Ok(None) => {}
+            Err(err) => self.stats.failed_splits.push(SplitSearchError {
+                split_id: split_id.to_string(),
+                error: format!("{err}"),
+                retryable_error: true,
+            }),
+        }
+    }
+}
+
 struct LeafSearchContext {
     searcher_context: Arc<SearcherContext>,
     split_outcome_counters: Arc<SplitSearchOutcomeCounters>,
-    incremental_merge_collector: Arc<Mutex<IncrementalCollector>>,
+    split_results: Arc<Mutex<SplitResults>>,
     doc_mapper: Arc<DocMapper>,
     split_filter: Arc<RwLock<CanSplitDoBetter>>,
 }
@@ -1711,7 +1772,7 @@ async fn leaf_search_single_split_wrapper(
     let timer = crate::SEARCH_METRICS
         .leaf_search_split_duration_secs
         .start_timer();
-    let leaf_search_single_split_opt_res: crate::Result<Option<LeafSearchResponse>> =
+    let leaf_search_single_split_opt_res: crate::Result<Option<SplitSearchOutput>> =
         leaf_search_single_split(
             request,
             ctx.clone(),
@@ -1730,25 +1791,9 @@ async fn leaf_search_single_split_wrapper(
         timer.observe_duration();
     }
 
-    let mut locked_incremental_merge_collector = ctx.incremental_merge_collector.lock().unwrap();
-    match leaf_search_single_split_opt_res {
-        Ok(Some(split_search_res)) => {
-            if let Err(err) = locked_incremental_merge_collector.add_result(split_search_res) {
-                locked_incremental_merge_collector.add_failed_split(SplitSearchError {
-                    split_id: split.split_id.clone(),
-                    error: format!("Error parsing aggregation result: {err}"),
-                    retryable_error: true,
-                });
-            }
-        }
-        Ok(None) => {}
-        Err(err) => locked_incremental_merge_collector.add_failed_split(SplitSearchError {
-            split_id: split.split_id.clone(),
-            error: format!("{err}"),
-            retryable_error: true,
-        }),
-    }
-    if let Some(last_hit) = locked_incremental_merge_collector.peek_worst_hit() {
+    let mut split_results = ctx.split_results.lock().unwrap();
+    split_results.add_split_search(&split.split_id, leaf_search_single_split_opt_res);
+    if let Some(last_hit) = split_results.collector.peek_worst_hit() {
         // TODO: we could use the RWLock instead and read the value instead of updating it
         // unconditionally.
         ctx.split_filter
@@ -1782,6 +1827,72 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn test_split_results_add_split_search() {
+        let request = SearchRequest {
+            max_hits: 10,
+            aggregation_request: Some(
+                r#"{"num_traces":20,"trace_id_field_name":"trace_id","span_timestamp_field_name":"span_start_timestamp_nanos"}"#
+                    .to_string(),
+            ),
+            ..Default::default()
+        };
+        let collector = make_merge_collector(&request, Default::default()).unwrap();
+        let mut split_results = SplitResults {
+            collector: IncrementalCollector::new(collector),
+            stats: LeafSearchStats::default(),
+        };
+        let resource_stats = ResourceStats {
+            cpu_microsecs: 100,
+            ..Default::default()
+        };
+        split_results.add_split_search(
+            "merged",
+            Ok(Some(SplitSearchOutput {
+                result: PartialLeafSearchResponse {
+                    num_hits: 1,
+                    ..Default::default()
+                },
+                resource_stats: Some(resource_stats),
+            })),
+        );
+        // An aggregation result that cannot be parsed fails the merge.
+        split_results.add_split_search(
+            "not_mergeable",
+            Ok(Some(SplitSearchOutput {
+                result: PartialLeafSearchResponse {
+                    intermediate_aggregation_result: Some(vec![0xff; 16]),
+                    ..Default::default()
+                },
+                resource_stats: Some(resource_stats),
+            })),
+        );
+        // A split answered by the partial result cache has no resource stats: it cost nothing.
+        split_results.add_split_search(
+            "cache_hit",
+            Ok(Some(SplitSearchOutput {
+                result: PartialLeafSearchResponse {
+                    num_hits: 2,
+                    ..Default::default()
+                },
+                resource_stats: None,
+            })),
+        );
+        split_results.add_split_search("pruned", Ok(None));
+        split_results.add_split_search("failed", Err(SearchError::Internal("error".to_string())));
+
+        let leaf_response =
+            assemble_leaf_response(PartialLeafSearchResponse::default(), split_results.stats);
+        assert_eq!(leaf_response.num_successful_splits, 2);
+        let failed_split_ids: Vec<&str> = leaf_response
+            .failed_splits
+            .iter()
+            .map(|split_error| split_error.split_id.as_str())
+            .collect();
+        assert_eq!(failed_split_ids, ["not_mergeable", "failed"]);
+        assert_eq!(leaf_response.resource_stats.unwrap().cpu_microsecs, 200);
+    }
 
     #[tokio::test]
     async fn test_configure_storage_retries_skips_storages_applying_a_policy() {

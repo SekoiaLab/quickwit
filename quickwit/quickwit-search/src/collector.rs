@@ -17,15 +17,15 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use itertools::{Either, Itertools};
+use itertools::Either;
 use quickwit_common::binary_heap::{SortKeyMapper, TopK};
 use quickwit_common::numeric_types::num_proj::{
     ProjectedNumber, f64_to_i64, f64_to_u64, i64_to_f64, i64_to_u64, u64_to_f64, u64_to_i64,
 };
 use quickwit_doc_mapper::{FastFieldWarmupInfo, WarmupInfo};
 use quickwit_proto::search::{
-    LeafSearchResponse, PartialHit, ResourceStats, SearchRequest, SortByValue, SortOrder,
-    SortValue, SplitSearchError, SplitsByOutcome, TypeSortKey,
+    LeafSearchResponse, PartialHit, PartialLeafSearchResponse, ResourceStats, SearchRequest,
+    SortByValue, SortOrder, SortValue, SplitSearchError, SplitsByOutcome, TypeSortKey,
 };
 use quickwit_proto::types::SplitId;
 use serde::Deserialize;
@@ -45,10 +45,7 @@ use tantivy::{
 use crate::find_trace_ids_collector::{FindTraceIdsCollector, FindTraceIdsSegmentCollector, Span};
 use crate::sort_repr::{ElidableU64, InternalSortValueRepr, InternalValueRepr};
 use crate::top_k_collector::QuickwitSegmentTopKCollector;
-use crate::{
-    GlobalDocAddress, merge_resource_stats, merge_resource_stats_it, merge_splits_by_outcome,
-    merge_splits_by_outcome_it,
-};
+use crate::{GlobalDocAddress, merge_resource_stats, merge_splits_by_outcome};
 
 #[derive(Clone, Debug)]
 pub(crate) enum SortByComponent {
@@ -809,7 +806,7 @@ fn get_sorting_field_extractors<V1: ElidableU64, V2: ElidableU64>(
 }
 
 impl SegmentCollector for QuickwitSegmentCollector {
-    type Fruit = tantivy::Result<LeafSearchResponse>;
+    type Fruit = tantivy::Result<PartialLeafSearchResponse>;
 
     #[inline]
     fn collect_block(&mut self, filtered_docs: &[DocId]) {
@@ -869,15 +866,10 @@ impl SegmentCollector for QuickwitSegmentCollector {
             None => None,
         };
 
-        Ok(LeafSearchResponse {
+        Ok(PartialLeafSearchResponse {
             intermediate_aggregation_result,
             num_hits: self.num_hits,
             partial_hits,
-            failed_splits: Vec::new(),
-            num_attempted_splits: 1,
-            num_successful_splits: 1,
-            resource_stats: None,
-            splits_by_outcome: None,
         })
     }
 }
@@ -1057,7 +1049,7 @@ impl QuickwitCollector {
 
 impl Collector for QuickwitCollector {
     type Child = QuickwitSegmentCollector;
-    type Fruit = LeafSearchResponse;
+    type Fruit = PartialLeafSearchResponse;
 
     fn for_segment(
         &self,
@@ -1174,16 +1166,16 @@ impl Collector for QuickwitCollector {
 
     fn merge_fruits(
         &self,
-        segment_fruits: Vec<tantivy::Result<LeafSearchResponse>>,
+        segment_fruits: Vec<tantivy::Result<PartialLeafSearchResponse>>,
     ) -> tantivy::Result<Self::Fruit> {
-        let segment_fruits: tantivy::Result<Vec<LeafSearchResponse>> =
+        let segment_fruits: tantivy::Result<Vec<PartialLeafSearchResponse>> =
             segment_fruits.into_iter().collect();
         // We want the hits in [start_offset..start_offset + max_hits).
         // All leaves will return their top [0..start_offset + max_hits) documents.
         // We compute the overall [0..start_offset + max_hits) documents ...
         let num_hits = self.start_offset + self.max_hits;
         let (sort_order1, sort_order2) = self.sort_by.sort_orders();
-        let mut merged_leaf_response = merge_leaf_responses(
+        let mut merged_response = merge_partial_responses(
             &self.aggregation,
             segment_fruits?,
             sort_order1,
@@ -1193,14 +1185,31 @@ impl Collector for QuickwitCollector {
         // ... and drop the first [..start_offsets) hits.
         // note that self.start_offset is 0 when merging from leaf_search, and is only set when
         // merging from root_search, so as to remove the firsts elements only once.
-        merged_leaf_response.partial_hits.drain(
-            0..self
-                .start_offset
-                .min(merged_leaf_response.partial_hits.len()),
-        );
-        merged_leaf_response.partial_hits.truncate(self.max_hits);
-        Ok(merged_leaf_response)
+        merged_response
+            .partial_hits
+            .drain(0..self.start_offset.min(merged_response.partial_hits.len()));
+        merged_response.partial_hits.truncate(self.max_hits);
+        Ok(merged_response)
     }
+}
+
+/// Merges leaf responses: their results with `collector`, and their [`LeafSearchStats`] by adding
+/// them up.
+pub(crate) fn merge_leaf_responses(
+    collector: &QuickwitCollector,
+    leaf_responses: Vec<LeafSearchResponse>,
+) -> tantivy::Result<LeafSearchResponse> {
+    let mut stats = LeafSearchStats::default();
+    let results: Vec<tantivy::Result<PartialLeafSearchResponse>> = leaf_responses
+        .into_iter()
+        .map(|leaf_response| {
+            let (result, leaf_stats) = split_leaf_response(leaf_response);
+            stats.merge(leaf_stats);
+            Ok(result)
+        })
+        .collect();
+    let result = collector.merge_fruits(results)?;
+    Ok(assemble_leaf_response(result, stats))
 }
 
 fn map_error(error: postcard::Error) -> TantivyError {
@@ -1253,54 +1262,29 @@ fn merge_intermediate_aggregation_result<'a>(
     Ok(merged_intermediate_aggregation_result)
 }
 
-/// Merges a set of Leaf Results.
-fn merge_leaf_responses(
+/// Merges a set of partial leaf search responses.
+fn merge_partial_responses(
     aggregations_opt: &Option<QuickwitAggregations>,
-    mut leaf_responses: Vec<LeafSearchResponse>,
+    mut responses: Vec<PartialLeafSearchResponse>,
     sort_order1: SortOrder,
     sort_order2: SortOrder,
     max_hits: usize,
-) -> tantivy::Result<LeafSearchResponse> {
+) -> tantivy::Result<PartialLeafSearchResponse> {
     // Optimization: No merging needed if there is only one result.
-    if leaf_responses.len() == 1 {
-        return Ok(leaf_responses.pop().unwrap());
+    if responses.len() == 1 {
+        return Ok(responses.pop().unwrap());
     }
-
-    let resource_stats_it = leaf_responses
-        .iter()
-        .map(|leaf_response| &leaf_response.resource_stats);
-    let merged_resource_stats = merge_resource_stats_it(resource_stats_it);
-
-    let merged_splits_by_outcome =
-        merge_splits_by_outcome_it(leaf_responses.iter().map(|r| r.splits_by_outcome));
-
     let merged_intermediate_aggregation_result: Option<Vec<u8>> =
         merge_intermediate_aggregation_result(
             aggregations_opt,
-            leaf_responses.iter().filter_map(|leaf_response| {
-                leaf_response.intermediate_aggregation_result.as_deref()
-            }),
+            responses
+                .iter()
+                .filter_map(|response| response.intermediate_aggregation_result.as_deref()),
         )?;
-    let num_attempted_splits = leaf_responses
-        .iter()
-        .map(|leaf_response| leaf_response.num_attempted_splits)
-        .sum();
-    let num_successful_splits = leaf_responses
-        .iter()
-        .map(|leaf_response| leaf_response.num_successful_splits)
-        .sum::<u64>();
-    let num_hits: u64 = leaf_responses
-        .iter()
-        .map(|leaf_response| leaf_response.num_hits)
-        .sum();
-    let failed_splits = leaf_responses
-        .iter()
-        .flat_map(|leaf_response| leaf_response.failed_splits.iter())
-        .cloned()
-        .collect_vec();
-    let all_partial_hits: Vec<PartialHit> = leaf_responses
+    let num_hits: u64 = responses.iter().map(|response| response.num_hits).sum();
+    let all_partial_hits: Vec<PartialHit> = responses
         .into_iter()
-        .flat_map(|leaf_response| leaf_response.partial_hits)
+        .flat_map(|response| response.partial_hits)
         .collect();
     let top_k_partial_hits: Vec<PartialHit> = top_k_partial_hits(
         all_partial_hits.into_iter(),
@@ -1308,16 +1292,74 @@ fn merge_leaf_responses(
         sort_order2,
         max_hits,
     );
-    Ok(LeafSearchResponse {
+    Ok(PartialLeafSearchResponse {
         intermediate_aggregation_result: merged_intermediate_aggregation_result,
         num_hits,
         partial_hits: top_k_partial_hits,
-        failed_splits,
-        num_attempted_splits,
-        num_successful_splits,
-        resource_stats: merged_resource_stats,
-        splits_by_outcome: merged_splits_by_outcome,
     })
+}
+
+/// What a [`LeafSearchResponse`] tells about the search of its splits, apart from their results:
+/// the splits that failed, how many were searched, and what it cost.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LeafSearchStats {
+    pub failed_splits: Vec<SplitSearchError>,
+    pub num_successful_splits: u64,
+    pub resource_stats: Option<ResourceStats>,
+    pub splits_by_outcome: Option<SplitsByOutcome>,
+}
+
+impl LeafSearchStats {
+    pub(crate) fn merge(&mut self, other: LeafSearchStats) {
+        self.failed_splits.extend(other.failed_splits);
+        self.num_successful_splits += other.num_successful_splits;
+        merge_resource_stats(&other.resource_stats, &mut self.resource_stats);
+        merge_splits_by_outcome(other.splits_by_outcome, &mut self.splits_by_outcome);
+    }
+}
+
+/// Assembles the leaf response of `result`, with its `stats`.
+pub(crate) fn assemble_leaf_response(
+    result: PartialLeafSearchResponse,
+    stats: LeafSearchStats,
+) -> LeafSearchResponse {
+    LeafSearchResponse {
+        num_hits: result.num_hits,
+        partial_hits: result.partial_hits,
+        intermediate_aggregation_result: result.intermediate_aggregation_result,
+        failed_splits: stats.failed_splits,
+        num_successful_splits: stats.num_successful_splits,
+        resource_stats: stats.resource_stats,
+        splits_by_outcome: stats.splits_by_outcome,
+    }
+}
+
+/// Splits a leaf response into its result and its stats, the inverse of
+/// [`assemble_leaf_response`].
+pub(crate) fn split_leaf_response(
+    leaf_response: LeafSearchResponse,
+) -> (PartialLeafSearchResponse, LeafSearchStats) {
+    let LeafSearchResponse {
+        num_hits,
+        partial_hits,
+        intermediate_aggregation_result,
+        failed_splits,
+        num_successful_splits,
+        resource_stats,
+        splits_by_outcome,
+    } = leaf_response;
+    let result = PartialLeafSearchResponse {
+        num_hits,
+        partial_hits,
+        intermediate_aggregation_result,
+    };
+    let stats = LeafSearchStats {
+        failed_splits,
+        num_successful_splits,
+        resource_stats,
+        splits_by_outcome,
+    };
+    (result, stats)
 }
 
 /// Mutates partial_hits so that it contains the top-num_hitso hits,
@@ -1489,18 +1531,13 @@ impl SortKeyMapper<PartialHit> for HitSortingMapper {
     }
 }
 
-/// Incrementally merge segment results.
+/// Incrementally merge search results.
 #[derive(Clone)]
 pub(crate) struct IncrementalCollector {
     top_k_hits: TopK<PartialHit, PartialHitSortingKey, HitSortingMapper>,
     incremental_aggregation: QuickwitIncrementalAggregations,
     num_hits: u64,
-    failed_splits: Vec<SplitSearchError>,
-    num_attempted_splits: u64,
-    num_successful_splits: u64,
     start_offset: usize,
-    resource_stats: Option<ResourceStats>,
-    splits_by_outcome: Option<SplitsByOutcome>,
 }
 
 /// Merging intermediate aggregation results totalling fewer bytes than this is cheap enough to run
@@ -1592,45 +1629,26 @@ impl IncrementalCollector {
             start_offset: collector.start_offset,
             incremental_aggregation,
             num_hits: 0,
-            failed_splits: Vec::new(),
-            num_attempted_splits: 0,
-            num_successful_splits: 0,
-            resource_stats: None,
-            splits_by_outcome: None,
         }
     }
 
     /// Merge one search result with the current state
-    pub(crate) fn add_result(&mut self, leaf_response: LeafSearchResponse) -> tantivy::Result<()> {
-        let LeafSearchResponse {
+    pub(crate) fn add_result(
+        &mut self,
+        response: PartialLeafSearchResponse,
+    ) -> tantivy::Result<()> {
+        let PartialLeafSearchResponse {
             num_hits,
             partial_hits,
-            failed_splits,
-            num_attempted_splits,
             intermediate_aggregation_result,
-            num_successful_splits,
-            resource_stats,
-            splits_by_outcome,
-        } = leaf_response;
-
-        merge_resource_stats(&resource_stats, &mut self.resource_stats);
-        merge_splits_by_outcome(splits_by_outcome, &mut self.splits_by_outcome);
-
+        } = response;
         self.num_hits += num_hits;
         self.top_k_hits.add_entries(partial_hits.into_iter());
-        self.failed_splits.extend(failed_splits);
-        self.num_attempted_splits += num_attempted_splits;
-        self.num_successful_splits += num_successful_splits;
         if let Some(intermediate_aggregation_result) = intermediate_aggregation_result {
             self.incremental_aggregation
                 .add(intermediate_aggregation_result)?;
         }
         Ok(())
-    }
-
-    /// Add a failed split to the state
-    pub(crate) fn add_failed_split(&mut self, split_error: SplitSearchError) {
-        self.failed_splits.push(split_error)
     }
 
     /// Get the worst top-hit. Can be used to skip splits if they can't possibly do better.
@@ -1651,28 +1669,23 @@ impl IncrementalCollector {
         }
     }
 
-    /// Finalize the merge, creating a LeafSearchResponse.
     /// Returns whether [`Self::finalize`] is likely CPU intensive enough to run on the search
     /// thread pool. Finalizing is cheap unless it has aggregation results to merge.
     pub(crate) fn is_finalize_cpu_intensive(&self) -> bool {
         AggregationMergeSummary::of_incremental(&self.incremental_aggregation).is_cpu_intensive()
     }
 
-    pub(crate) fn finalize(self) -> tantivy::Result<LeafSearchResponse> {
+    /// Finalize the merge.
+    pub(crate) fn finalize(self) -> tantivy::Result<PartialLeafSearchResponse> {
         let intermediate_aggregation_result = self.incremental_aggregation.finalize()?;
         let mut partial_hits = self.top_k_hits.finalize();
         if self.start_offset != 0 {
             partial_hits.drain(0..self.start_offset.min(partial_hits.len()));
         }
-        Ok(LeafSearchResponse {
+        Ok(PartialLeafSearchResponse {
             num_hits: self.num_hits,
             partial_hits,
-            failed_splits: self.failed_splits,
-            num_attempted_splits: self.num_attempted_splits,
-            num_successful_splits: self.num_successful_splits,
             intermediate_aggregation_result,
-            resource_stats: self.resource_stats,
-            splits_by_outcome: self.splits_by_outcome,
         })
     }
 }
@@ -1682,8 +1695,8 @@ mod tests {
     use std::cmp::Ordering;
 
     use quickwit_proto::search::{
-        LeafSearchResponse, PartialHit, ResourceStats, SearchRequest, SortByValue, SortField,
-        SortOrder, SortValue, SplitSearchError, SplitsByOutcome,
+        LeafSearchResponse, PartialHit, PartialLeafSearchResponse, ResourceStats, SearchRequest,
+        SortByValue, SortField, SortOrder, SortValue, SplitSearchError, SplitsByOutcome,
     };
     use tantivy::TantivyDocument;
     use tantivy::aggregation::agg_req::Aggregations;
@@ -1692,7 +1705,7 @@ mod tests {
 
     use super::{
         IncrementalCollector, QuickwitAggregations, make_merge_collector,
-        merge_intermediate_aggregation_result, top_k_partial_hits,
+        merge_intermediate_aggregation_result, merge_leaf_responses, top_k_partial_hits,
     };
 
     #[test]
@@ -2455,276 +2468,158 @@ mod tests {
         );
     }
 
-    /// Merge intermediate results, asserting that both the regular and
-    /// incremental merge produce the same output.
+    /// Merge partial responses, asserting that the regular and the incremental collector merges
+    /// produce the same output.
     fn merge_on_both_collectors(
         request: &SearchRequest,
-        results: Vec<LeafSearchResponse>,
-    ) -> LeafSearchResponse {
+        responses: Vec<PartialLeafSearchResponse>,
+    ) -> PartialLeafSearchResponse {
         let collector = make_merge_collector(request, Default::default()).unwrap();
         let mut incremental_collector = IncrementalCollector::new(collector.clone());
 
-        let result = collector
-            .merge_fruits(results.iter().cloned().map(Ok).collect())
+        let merged_response = collector
+            .merge_fruits(responses.iter().cloned().map(Ok).collect())
             .unwrap();
 
-        for split_result in results {
-            incremental_collector.add_result(split_result).unwrap();
+        for response in responses {
+            incremental_collector.add_result(response).unwrap();
         }
+        let incremental_response = incremental_collector.finalize().unwrap();
+        assert_eq!(merged_response, incremental_response);
+        merged_response
+    }
 
-        let incremental_result = incremental_collector.finalize().unwrap();
-        assert_eq!(result, incremental_result);
-        result
+    fn partial_hit(split_id: &str, doc_id: u32, sort_value: i64) -> PartialHit {
+        PartialHit {
+            split_id: split_id.to_string(),
+            segment_ord: 0,
+            doc_id,
+            sort_value: Some(SortValue::I64(sort_value).into()),
+            sort_value2: None,
+        }
+    }
+
+    fn timestamp_sorted_request(sort_order: SortOrder) -> SearchRequest {
+        SearchRequest {
+            start_offset: 0,
+            max_hits: 2,
+            sort_fields: vec![SortField {
+                field_name: "timestamp".to_string(),
+                sort_order: sort_order as i32,
+                sort_datetime_format: None,
+            }],
+            aggregation_request: None,
+            ..Default::default()
+        }
     }
 
     #[test]
     fn test_merge_collectors() {
+        let single_response = PartialLeafSearchResponse {
+            num_hits: 1234,
+            partial_hits: vec![partial_hit("1", 123, 1234)],
+            intermediate_aggregation_result: None,
+        };
         let result = merge_on_both_collectors(
-            &SearchRequest {
-                start_offset: 0,
-                max_hits: 2,
-                sort_fields: vec![SortField {
-                    field_name: "timestamp".to_string(),
-                    sort_order: SortOrder::Desc as i32,
-                    sort_datetime_format: None,
-                }],
-                aggregation_request: None,
-                ..Default::default()
-            },
-            vec![LeafSearchResponse {
-                num_hits: 1234,
-                partial_hits: vec![PartialHit {
-                    split_id: "1".to_string(),
-                    segment_ord: 0,
-                    doc_id: 123,
-                    sort_value: Some(SortValue::I64(1234).into()),
-                    sort_value2: None,
-                }],
-                failed_splits: Vec::new(),
-                num_attempted_splits: 3,
-                num_successful_splits: 3,
-                intermediate_aggregation_result: None,
-                resource_stats: None,
-                splits_by_outcome: None,
-            }],
+            &timestamp_sorted_request(SortOrder::Desc),
+            vec![single_response.clone()],
         );
+        assert_eq!(result, single_response);
 
+        let responses = vec![
+            PartialLeafSearchResponse {
+                num_hits: 1234,
+                partial_hits: vec![partial_hit("1", 123, 1234), partial_hit("1", 125, 1236)],
+                intermediate_aggregation_result: None,
+            },
+            PartialLeafSearchResponse {
+                num_hits: 10,
+                partial_hits: vec![partial_hit("2", 3, 1235)],
+                intermediate_aggregation_result: None,
+            },
+        ];
+        let result = merge_on_both_collectors(
+            &timestamp_sorted_request(SortOrder::Desc),
+            responses.clone(),
+        );
         assert_eq!(
             result,
-            LeafSearchResponse {
-                num_hits: 1234,
-                partial_hits: vec![PartialHit {
-                    split_id: "1".to_string(),
-                    segment_ord: 0,
-                    doc_id: 123,
-                    sort_value: Some(SortValue::I64(1234).into()),
-                    sort_value2: None,
-                }],
-                failed_splits: Vec::new(),
-                num_attempted_splits: 3,
-                num_successful_splits: 3,
+            PartialLeafSearchResponse {
+                num_hits: 1244,
+                partial_hits: vec![partial_hit("1", 125, 1236), partial_hit("2", 3, 1235)],
                 intermediate_aggregation_result: None,
-                resource_stats: None,
-                splits_by_outcome: None,
             }
         );
 
-        let result = merge_on_both_collectors(
-            &SearchRequest {
-                start_offset: 0,
-                max_hits: 2,
-                sort_fields: vec![SortField {
-                    field_name: "timestamp".to_string(),
-                    sort_order: SortOrder::Desc as i32,
-                    sort_datetime_format: None,
-                }],
-                aggregation_request: None,
-                ..Default::default()
-            },
-            vec![
-                LeafSearchResponse {
-                    num_hits: 1234,
-                    partial_hits: vec![
-                        PartialHit {
-                            split_id: "1".to_string(),
-                            segment_ord: 0,
-                            doc_id: 123,
-                            sort_value: Some(SortValue::I64(1234).into()),
-                            sort_value2: None,
-                        },
-                        PartialHit {
-                            split_id: "1".to_string(),
-                            segment_ord: 0,
-                            doc_id: 125,
-                            sort_value: Some(SortValue::I64(1236).into()),
-                            sort_value2: None,
-                        },
-                    ],
-                    failed_splits: Vec::new(),
-                    num_attempted_splits: 3,
-                    num_successful_splits: 3,
-                    intermediate_aggregation_result: None,
-                    resource_stats: None,
-                    splits_by_outcome: None,
-                },
-                LeafSearchResponse {
-                    num_hits: 10,
-                    partial_hits: vec![PartialHit {
-                        split_id: "2".to_string(),
-                        segment_ord: 0,
-                        doc_id: 3,
-                        sort_value: Some(SortValue::I64(1235).into()),
-                        sort_value2: None,
-                    }],
-                    failed_splits: vec![SplitSearchError {
-                        error: "fake error".to_string(),
-                        split_id: "3".to_string(),
-                        retryable_error: true,
-                    }],
-                    num_attempted_splits: 2,
-                    num_successful_splits: 1,
-                    intermediate_aggregation_result: None,
-                    resource_stats: None,
-                    splits_by_outcome: None,
-                },
-            ],
-        );
-
+        // same responses, but we reverse sort order
+        let result = merge_on_both_collectors(&timestamp_sorted_request(SortOrder::Asc), responses);
         assert_eq!(
             result,
-            LeafSearchResponse {
+            PartialLeafSearchResponse {
                 num_hits: 1244,
-                partial_hits: vec![
-                    PartialHit {
-                        split_id: "1".to_string(),
-                        segment_ord: 0,
-                        doc_id: 125,
-                        sort_value: Some(SortValue::I64(1236).into()),
-                        sort_value2: None,
-                    },
-                    PartialHit {
-                        split_id: "2".to_string(),
-                        segment_ord: 0,
-                        doc_id: 3,
-                        sort_value: Some(SortValue::I64(1235).into()),
-                        sort_value2: None,
-                    },
-                ],
+                partial_hits: vec![partial_hit("1", 123, 1234), partial_hit("2", 3, 1235)],
+                intermediate_aggregation_result: None,
+            }
+        );
+        // TODO would be nice to test aggregation too.
+    }
+
+    #[test]
+    fn test_merge_leaf_responses_adds_up_stats() {
+        let collector = make_merge_collector(
+            &timestamp_sorted_request(SortOrder::Desc),
+            Default::default(),
+        )
+        .unwrap();
+        let leaf_responses = vec![
+            LeafSearchResponse {
+                num_hits: 1234,
+                partial_hits: vec![partial_hit("1", 123, 1234)],
+                failed_splits: Vec::new(),
+                num_successful_splits: 3,
+                intermediate_aggregation_result: None,
+                resource_stats: Some(ResourceStats {
+                    cpu_microsecs: 100,
+                    ..Default::default()
+                }),
+                splits_by_outcome: Some(SplitsByOutcome {
+                    processed: 3,
+                    cache_hit: 1,
+                    ..Default::default()
+                }),
+            },
+            LeafSearchResponse {
+                num_hits: 10,
+                partial_hits: vec![partial_hit("2", 3, 1235)],
                 failed_splits: vec![SplitSearchError {
                     error: "fake error".to_string(),
                     split_id: "3".to_string(),
                     retryable_error: true,
                 }],
-                num_attempted_splits: 5,
-                num_successful_splits: 4,
+                num_successful_splits: 1,
                 intermediate_aggregation_result: None,
-                resource_stats: None,
-                splits_by_outcome: None,
-            }
-        );
-
-        // same request, but we reverse sort order
-        let result = merge_on_both_collectors(
-            &SearchRequest {
-                start_offset: 0,
-                max_hits: 2,
-                sort_fields: vec![SortField {
-                    field_name: "timestamp".to_string(),
-                    sort_order: SortOrder::Asc as i32,
-                    sort_datetime_format: None,
-                }],
-                aggregation_request: None,
-                ..Default::default()
+                resource_stats: Some(ResourceStats {
+                    cpu_microsecs: 50,
+                    ..Default::default()
+                }),
+                splits_by_outcome: Some(SplitsByOutcome {
+                    processed: 1,
+                    pruned_before_warmup: 1,
+                    ..Default::default()
+                }),
             },
-            vec![
-                LeafSearchResponse {
-                    num_hits: 1234,
-                    partial_hits: vec![
-                        PartialHit {
-                            split_id: "1".to_string(),
-                            segment_ord: 0,
-                            doc_id: 123,
-                            sort_value: Some(SortValue::I64(1234).into()),
-                            sort_value2: None,
-                        },
-                        PartialHit {
-                            split_id: "1".to_string(),
-                            segment_ord: 0,
-                            doc_id: 125,
-                            sort_value: Some(SortValue::I64(1236).into()),
-                            sort_value2: None,
-                        },
-                    ],
-                    failed_splits: Vec::new(),
-                    num_attempted_splits: 3,
-                    num_successful_splits: 3,
-                    intermediate_aggregation_result: None,
-                    resource_stats: Some(ResourceStats {
-                        cpu_microsecs: 100,
-                        ..Default::default()
-                    }),
-                    splits_by_outcome: Some(SplitsByOutcome {
-                        processed: 3,
-                        cache_hit: 1,
-                        ..Default::default()
-                    }),
-                },
-                LeafSearchResponse {
-                    num_hits: 10,
-                    partial_hits: vec![PartialHit {
-                        split_id: "2".to_string(),
-                        segment_ord: 0,
-                        doc_id: 3,
-                        sort_value: Some(SortValue::I64(1235).into()),
-                        sort_value2: None,
-                    }],
-                    failed_splits: vec![SplitSearchError {
-                        error: "fake error".to_string(),
-                        split_id: "3".to_string(),
-                        retryable_error: true,
-                    }],
-                    num_attempted_splits: 2,
-                    num_successful_splits: 1,
-                    intermediate_aggregation_result: None,
-                    resource_stats: Some(ResourceStats {
-                        cpu_microsecs: 50,
-                        ..Default::default()
-                    }),
-                    splits_by_outcome: Some(SplitsByOutcome {
-                        processed: 1,
-                        pruned_before_warmup: 1,
-                        ..Default::default()
-                    }),
-                },
-            ],
-        );
-
+        ];
+        let merged_response = merge_leaf_responses(&collector, leaf_responses).unwrap();
         assert_eq!(
-            result,
+            merged_response,
             LeafSearchResponse {
                 num_hits: 1244,
-                partial_hits: vec![
-                    PartialHit {
-                        split_id: "1".to_string(),
-                        segment_ord: 0,
-                        doc_id: 123,
-                        sort_value: Some(SortValue::I64(1234).into()),
-                        sort_value2: None,
-                    },
-                    PartialHit {
-                        split_id: "2".to_string(),
-                        segment_ord: 0,
-                        doc_id: 3,
-                        sort_value: Some(SortValue::I64(1235).into()),
-                        sort_value2: None,
-                    },
-                ],
+                partial_hits: vec![partial_hit("2", 3, 1235), partial_hit("1", 123, 1234)],
                 failed_splits: vec![SplitSearchError {
                     error: "fake error".to_string(),
                     split_id: "3".to_string(),
                     retryable_error: true,
                 }],
-                num_attempted_splits: 5,
                 num_successful_splits: 4,
                 intermediate_aggregation_result: None,
                 resource_stats: Some(ResourceStats {
@@ -2739,7 +2634,6 @@ mod tests {
                 }),
             }
         );
-        // TODO would be nice to test aggregation too.
     }
 
     #[test]
@@ -2770,7 +2664,7 @@ mod tests {
             make_merge_collector(&request_without_aggregation, Default::default()).unwrap();
         let mut incremental_collector = IncrementalCollector::new(collector);
         incremental_collector
-            .add_result(LeafSearchResponse::default())
+            .add_result(PartialLeafSearchResponse::default())
             .unwrap();
         assert!(!incremental_collector.is_finalize_cpu_intensive());
 
@@ -2786,14 +2680,14 @@ mod tests {
         let mut incremental_collector = IncrementalCollector::new(collector);
         // Intermediate aggregation results are only parsed when finalizing.
         incremental_collector
-            .add_result(LeafSearchResponse {
+            .add_result(PartialLeafSearchResponse {
                 intermediate_aggregation_result: Some(vec![0; 16]),
                 ..Default::default()
             })
             .unwrap();
         assert!(!incremental_collector.is_finalize_cpu_intensive());
         incremental_collector
-            .add_result(LeafSearchResponse {
+            .add_result(PartialLeafSearchResponse {
                 intermediate_aggregation_result: Some(vec![
                     0;
                     *super::AGGREGATION_MERGE_OFFLOAD_THRESHOLD_NUM_BYTES

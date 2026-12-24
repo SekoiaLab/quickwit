@@ -303,8 +303,6 @@ fn merge_original_with_retry_leaf_search_response(
     Ok(LeafSearchResponse {
         intermediate_aggregation_result,
         num_hits: original_response.num_hits + retry_response.num_hits,
-        num_attempted_splits: original_response.num_attempted_splits
-            + retry_response.num_attempted_splits,
         failed_splits: retry_response.failed_splits,
         partial_hits: original_response.partial_hits,
         num_successful_splits: original_response.num_successful_splits
@@ -491,7 +489,7 @@ mod tests {
             .expect_leaf_search()
             .return_once(|_: LeafSearchRequest| {
                 Ok(LeafSearchResponse {
-                    num_attempted_splits: 1,
+                    num_successful_splits: 1,
                     ..Default::default()
                 })
             });
@@ -506,7 +504,7 @@ mod tests {
             .leaf_search(request, first_client)
             .await
             .unwrap();
-        assert_eq!(leaf_search_response.num_attempted_splits, 1);
+        assert_eq!(leaf_search_response.num_successful_splits, 1);
     }
 
     #[tokio::test]
@@ -524,7 +522,7 @@ mod tests {
                         split_id: "split_2".to_string(),
                         retryable_error: true,
                     }],
-                    num_attempted_splits: 1,
+                    num_successful_splits: 1,
                     ..Default::default()
                 })
             });
@@ -540,7 +538,7 @@ mod tests {
                         split_id: "split_3".to_string(),
                         retryable_error: true,
                     }],
-                    num_attempted_splits: 1,
+                    num_successful_splits: 1,
                     ..Default::default()
                 })
             });
@@ -567,14 +565,14 @@ mod tests {
             num_hits: 1,
             partial_hits: vec![mock_partial_hit("split_1", 3, 1)],
             failed_splits: vec![split_error],
-            num_attempted_splits: 1,
+            num_successful_splits: 1,
             ..Default::default()
         };
         let leaf_response_retry = LeafSearchResponse {
             num_hits: 1,
             partial_hits: vec![mock_partial_hit("split_2", 3, 1)],
             failed_splits: Vec::new(),
-            num_attempted_splits: 1,
+            num_successful_splits: 1,
             ..Default::default()
         };
         let merged_leaf_search_response = merge_original_with_retry_leaf_search_results(
@@ -582,7 +580,7 @@ mod tests {
             Ok(leaf_response_retry),
         )
         .unwrap();
-        assert_eq!(merged_leaf_search_response.num_attempted_splits, 2);
+        assert_eq!(merged_leaf_search_response.num_successful_splits, 2);
         assert_eq!(merged_leaf_search_response.num_hits, 2);
         assert_eq!(merged_leaf_search_response.partial_hits.len(), 2);
         assert_eq!(merged_leaf_search_response.failed_splits.len(), 0);
@@ -600,7 +598,7 @@ mod tests {
             num_hits: 1,
             partial_hits: vec![mock_partial_hit("split_1", 3, 1)],
             failed_splits: vec![split_error],
-            num_attempted_splits: 1,
+            num_successful_splits: 1,
             ..Default::default()
         };
         let merged_result = merge_original_with_retry_leaf_search_results(
@@ -608,7 +606,7 @@ mod tests {
             Ok(leaf_response),
         )
         .unwrap();
-        assert_eq!(merged_result.num_attempted_splits, 1);
+        assert_eq!(merged_result.num_successful_splits, 1);
         assert_eq!(merged_result.num_hits, 1);
         assert_eq!(merged_result.partial_hits.len(), 1);
         assert_eq!(merged_result.failed_splits.len(), 1);
