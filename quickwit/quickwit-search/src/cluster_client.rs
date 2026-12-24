@@ -419,10 +419,7 @@ mod tests {
         let mut mock_search_service = MockSearchService::new();
         mock_search_service.expect_fetch_docs().return_once(
             |_: quickwit_proto::search::FetchDocsRequest| {
-                Ok(quickwit_proto::search::FetchDocsResponse {
-                    hits: Vec::new(),
-                    storage_download_stats: None,
-                })
+                Ok(quickwit_proto::search::FetchDocsResponse::default())
             },
         );
         let searcher_pool = searcher_pool_for_test([("127.0.0.1:1001", mock_search_service)]);
@@ -451,10 +448,7 @@ mod tests {
         let mut mock_search_service_2 = MockSearchService::new();
         mock_search_service_2.expect_fetch_docs().return_once(
             |_: quickwit_proto::search::FetchDocsRequest| {
-                Ok(quickwit_proto::search::FetchDocsResponse {
-                    hits: Vec::new(),
-                    storage_download_stats: None,
-                })
+                Ok(quickwit_proto::search::FetchDocsResponse::default())
             },
         );
         let searcher_pool = searcher_pool_for_test([
